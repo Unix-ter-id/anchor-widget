@@ -51,7 +51,7 @@ Item types:
 | `row` | items side by side | `items` |
 | `separator` | thin line | `color` |
 | `column` | items stacked vertically | `items`, `spacing` |
-| `disk` rings | every physical disk as a ring (used space), health/temperature turn it red; tap opens the disk in Files, the vault ring locks/unlocks | `vault`, `names`, `ring` |
+| `disk` rings | every physical disk as a ring: percent inside, "used / total GB" under the name; health/temperature turn it red; tap opens the disk in Files. The vault has a switch under its ring, and tapping a locked vault runs its unlock command | `vault`, `names`, `ring` |
 | `battery` | Apple-style rings for the laptop battery and Bluetooth devices (UPower); green + bolt while charging, red at 20% and below | `ring`, `thickness`, `max` |
 
 Any item can get `"card": true` (+ optional `width`, `style`) to become its own

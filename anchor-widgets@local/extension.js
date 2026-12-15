@@ -59,6 +59,16 @@ function fmtSize(bytes) {
     return `${Math.round(bytes / 1e9)} GB`;
 }
 
+// "312 / 512 GB" in Ukrainian units (decimal, like the box of the disk says)
+function fmtUsedTotal(used, total) {
+    const GB = '\u0413\u0411', TB = '\u0422\u0411';
+    if (total >= 1e12) {
+        const t = x => (x / 1e12).toFixed(x >= 1e13 ? 0 : 1).replace(/\.0$/, '');
+        return `${t(used)} / ${t(total)} ${TB}`;
+    }
+    return `${Math.round(used / 1e9)} / ${Math.round(total / 1e9)} ${GB}`;
+}
+
 // Runs argv asynchronously, calls cb(stdoutText | null).
 function runAsync(argv, cb) {
     try {
@@ -1343,7 +1353,7 @@ export default class AnchorWidgets extends Extension {
         const draw = disks => {
             // rebuild only when something visible changed (no flicker, no relayout)
             const key = JSON.stringify(disks.map(d => [d.name, d.mounted,
-                Math.round(100 * d.used / (d.size || 1)), d.status]));
+                Math.round(100 * d.used / (d.size || 1)), Math.round(d.used / 1e9), d.status]));
             if (key === lastKey)
                 return;
             lastKey = null;
@@ -1361,7 +1371,8 @@ export default class AnchorWidgets extends Extension {
                     (st.tempC !== undefined && st.tempC >= 70);
                 const rgb = bad || pct >= 90 ? [1.0, 0.27, 0.23] : pct >= 75 ? [1.0, 0.75, 0.3] : [1, 1, 1];
                 let icons = ['drive-harddisk-solidstate-symbolic', 'drive-harddisk-symbolic'];
-                let sub = d.mounted ? `${pct}%` : names.unmounted ?? 'off';
+                let sub = d.mounted ? fmtUsedTotal(d.used, d.size) : names.unmounted ?? 'off';
+                let inner = d.mounted ? `${pct}%` : null;
                 if (d.vault) {
                     icons = d.mounted ? ['changes-allow-symbolic'] : ['changes-prevent-symbolic'];
                     if (!d.mounted)
@@ -1369,13 +1380,19 @@ export default class AnchorWidgets extends Extension {
                 }
                 if (bad)
                     sub = `\u26a0 ${sub}`;
-                const cell = this._ring(ctx, {pct, rgb, icons, label: d.name, sub, ring, size});
-                // tap: the vault locks/unlocks, other disks open in Files
-                if (d.vault && item.vault?.command) {
-                    this._setAction(cell, () => runAsync(['bash', '-c', item.vault.command], () => {
-                        if (ctx.gen === this._gen)
-                            refreshSoon();
-                    }));
+                const cell = this._ring(ctx, {pct, rgb, icons, label: d.name, sub, inner, ring, size});
+                const vaultCmd = d.vault && item.vault?.command;
+                if (vaultCmd) {
+                    // the switch toggles; tapping the ring unlocks a locked vault
+                    // (password or fingerprint) or opens an open one in Files
+                    cell.add_child(this._vaultSwitch(d.mounted, item, ctx, () => refreshSoon()));
+                    if (d.mounted && d.mp)
+                        this._setAction(cell, () => this._launch([`xdg-open ${GLib.shell_quote(d.mp)}`]));
+                    else
+                        this._setAction(cell, () => runAsync(['bash', '-c', item.vault.command], () => {
+                            if (ctx.gen === this._gen)
+                                refreshSoon();
+                        }));
                 } else if (d.mounted && d.mp) {
                     this._setAction(cell, () => this._launch([`xdg-open ${GLib.shell_quote(d.mp)}`]));
                 }
@@ -1446,8 +1463,39 @@ export default class AnchorWidgets extends Extension {
         return box;
     }
 
+    // iOS-style switch under the vault ring: green = open, grey = locked.
+    _vaultSwitch(open, item, ctx, after) {
+        const W = 38, H = 22, K = 18;
+        const track = new St.Widget({
+            width: W, height: H, x_align: Clutter.ActorAlign.CENTER,
+            style: `border-radius: ${H / 2}px; margin-top: 3px; background-color: ${open ? 'rgb(52, 199, 89)' : 'rgba(255, 255, 255, 0.22)'};`,
+        });
+        const knob = new St.Widget({
+            width: K, height: K, y: (H - K) / 2, x: open ? W - K - 2 : 2,
+            style: `border-radius: ${K / 2}px; background-color: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);`,
+        });
+        track.add_child(knob);
+        let busy = false;
+        this._setAction(track, () => {
+            if (busy)
+                return;
+            busy = true;
+            knob.ease({x: open ? 2 : W - K - 2, duration: 180, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+            runAsync(['bash', '-c', item.vault.command], () => {
+                busy = false;
+                if (ctx.gen !== this._gen)
+                    return;
+                after();
+                // cancelled or failed: slide back until the real state arrives
+                knob.ease({x: open ? W - K - 2 : 2, duration: 180, delay: 4000,
+                    mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+            });
+        });
+        return track;
+    }
+
     // One Apple-style ring: track + arc for pct, an icon inside, label(s) below.
-    _ring(ctx, {pct, rgb = [1, 1, 1], icons, label, labelColor, sub, ring = 54, thick = 5, size = 13}) {
+    _ring(ctx, {pct, rgb = [1, 1, 1], icons, label, labelColor, sub, inner, ring = 54, thick = 5, size = 13}) {
         const cell = new St.BoxLayout({x_align: Clutter.ActorAlign.CENTER, style: 'spacing: 5px;'});
         this._vertical(cell);
         const stack = new St.Widget({layout_manager: new Clutter.BinLayout(), width: ring, height: ring,
@@ -1474,12 +1522,25 @@ export default class AnchorWidgets extends Extension {
         });
         const icon = new St.Icon({
             gicon: Gio.ThemedIcon.new_from_names(icons),
-            icon_size: Math.round(ring * 0.36),
+            icon_size: Math.round(ring * (inner ? 0.30 : 0.36)),
             x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
             style: 'color: #ffffff;',
         });
         stack.add_child(area);
-        stack.add_child(icon);
+        if (inner) {
+            // icon in the middle, the percentage just under it, both inside the ring
+            const mid = new St.BoxLayout({x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
+                style: 'spacing: 1px; padding-top: 4px;'});
+            this._vertical(mid);
+            mid.add_child(icon);
+            const t = this._label(ctx, {}, {size: Math.max(10, Math.round(ring * 0.22)), weight: '700',
+                align: Clutter.ActorAlign.CENTER, expand: false});
+            t.text = inner;
+            mid.add_child(t);
+            stack.add_child(mid);
+        } else {
+            stack.add_child(icon);
+        }
         cell.add_child(stack);
         const l = this._label(ctx, {}, {size, weight: '600', align: Clutter.ActorAlign.CENTER, expand: false,
             color: labelColor});
@@ -1704,9 +1765,15 @@ export default class AnchorWidgets extends Extension {
             if (!moved) {
                 // a tap, not a drag: run the action of whatever is under the pointer
                 const [x, y] = ev.get_coords();
-                let t = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, x, y);
-                while (t && t !== a && !t._awAction)
-                    t = t.get_parent();
+                // reactive pick first (a visible notification banner must not eat the tap)
+                let t = null;
+                for (const mode of [Clutter.PickMode.REACTIVE, Clutter.PickMode.ALL]) {
+                    t = global.stage.get_actor_at_pos(mode, x, y);
+                    while (t && t !== a && !t._awAction)
+                        t = t.get_parent();
+                    if (t?._awAction)
+                        break;
+                }
                 if (t?._awAction) {
                     try {
                         t._awAction();
