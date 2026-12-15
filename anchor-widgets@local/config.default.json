@@ -1,0 +1,100 @@
+{
+  "monitor": "largest",
+  "theme": "glass",
+  "topbar": {
+    "enabled": true,
+    "items": [
+      "cpu",
+      "ram",
+      "down",
+      "up",
+      "temp"
+    ],
+    "graphs": true,
+    "interval": 2
+  },
+  "style": {
+    "color": "#ffffff",
+    "size": 14,
+    "radius": 26,
+    "tint": "dark"
+  },
+  "panels": [
+    {
+      "anchor": "top-right",
+      "x": 1.5,
+      "y": 2.5,
+      "frame": false,
+      "direction": "row",
+      "gap": 12,
+      "items": [
+        {
+          "type": "battery",
+          "card": true,
+          "width": 64,
+          "ring": 56,
+          "style": {
+            "padding": 18
+          }
+        },
+        {
+          "type": "column",
+          "spacing": 12,
+          "items": [
+            {
+              "type": "column",
+              "card": true,
+              "width": 300,
+              "spacing": 4,
+              "items": [
+                {
+                  "type": "row",
+                  "items": [
+                    {
+                      "type": "clock",
+                      "format": "%H:%M",
+                      "size": 56,
+                      "weight": "800"
+                    },
+                    {
+                      "type": "weather",
+                      "size": 24
+                    }
+                  ]
+                },
+                {
+                  "type": "clock",
+                  "format": "%A, %-d %B",
+                  "size": 15,
+                  "capitalize": true,
+                  "opacity": 0.8,
+                  "align": "start"
+                }
+              ]
+            },
+            {
+              "type": "calendar",
+              "card": true,
+              "width": 300,
+              "size": 13,
+              "cell": 42
+            },
+            {
+              "type": "disk",
+              "card": true,
+              "width": 300,
+              "size": 13,
+              "names": {
+                "system": "Система",
+                "unmounted": "не підключено",
+                "health": "здоров’я",
+                "warning": "увага",
+                "locked": "закрито"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
