@@ -14,6 +14,7 @@ import Shell from 'gi://Shell';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'anchor-widgets']);
@@ -84,18 +85,32 @@ function css(obj) {
 
 // ---------- rounded-corner mask (GLSL) ----------
 
+// Liquid glass: rounded mask + lens-like refraction near the edge,
+// a bit more colour, and a specular rim that is brightest top-left.
 const CORNER_DECL = `
 uniform float radius;
 uniform float width;
 uniform float height;
+uniform float edge;
+uniform float strength;
 `;
 const CORNER_CODE = `
-vec2 p = cogl_tex_coord_in[0].xy * vec2(width, height);
-vec2 q = min(p, vec2(width, height) - p);
-float a = 1.0;
-if (q.x < radius && q.y < radius)
-    a = clamp(radius - length(vec2(radius) - q) + 0.5, 0.0, 1.0);
-cogl_color_out *= a;
+vec2 size = vec2(width, height);
+vec2 p = cogl_tex_coord_in[0].xy * size;
+vec2 q = min(p, size - p);
+float dEdge = (q.x < radius && q.y < radius) ? radius - length(vec2(radius) - q) : min(q.x, q.y);
+float mask = clamp(dEdge + 0.5, 0.0, 1.0);
+float t = clamp(1.0 - dEdge / edge, 0.0, 1.0);
+vec2 dir = normalize(size * 0.5 - p + vec2(0.0001));
+vec2 uv = clamp((p + dir * t * t * strength) / size, vec2(0.0), vec2(1.0));
+vec4 col = texture2D(cogl_sampler0, uv);
+float l = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+col.rgb = mix(vec3(l), col.rgb, 1.35) * 1.03;
+vec2 n = normalize(p - size * 0.5 + vec2(0.0001));
+float light = 0.45 + 0.55 * max(dot(n, normalize(vec2(-0.6, -0.8))), 0.0);
+float rim = 1.0 - smoothstep(0.0, 1.8, dEdge);
+col.rgb += (rim * light * 0.65 + t * t * 0.07) * col.a;
+cogl_color_out = col * mask;
 `;
 
 const SNIPPET_HOOK = (Shell.SnippetHook ?? Cogl.SnippetHook)?.FRAGMENT;
@@ -106,6 +121,8 @@ class AnchorWidgetsCornerEffect extends Shell.GLSLEffect {
         super._init();
         this._radius = radius;
         this._rLoc = this.get_uniform_location('radius');
+        this._eLoc = this.get_uniform_location('edge');
+        this._sLoc = this.get_uniform_location('strength');
         this._wLoc = this.get_uniform_location('width');
         this._hLoc = this.get_uniform_location('height');
     }
@@ -116,6 +133,8 @@ class AnchorWidgetsCornerEffect extends Shell.GLSLEffect {
 
     setSize(w, h) {
         this.set_uniform_float(this._rLoc, 1, [this._radius]);
+        this.set_uniform_float(this._eLoc, 1, [Math.min(22, Math.min(w, h) / 3)]);
+        this.set_uniform_float(this._sLoc, 1, [14]);
         this.set_uniform_float(this._wLoc, 1, [w]);
         this.set_uniform_float(this._hLoc, 1, [h]);
         this.queue_repaint();
@@ -256,7 +275,7 @@ function parseDisks(json, names, vault = null) {
             const used = mounts.reduce((a, m) => a + m.used, 0);
             const name = root ? names.system ?? 'System'
                 : main.label || GLib.path_get_basename(main.mp) || model || d.name;
-            disks.push({name: isVault ? vault.name ?? name : name, size, used, mounted: true, root: !!root, dev: d.name, model, vault: isVault});
+            disks.push({name: isVault ? vault.name ?? name : name, size, used, mounted: true, root: !!root, dev: d.name, model, vault: isVault, mp: main.mp});
         } else {
             disks.push({name: isVault ? vault.name ?? model : model || d.name, size: Number(d.size), used: 0, mounted: false, dev: d.name, model, vault: isVault});
         }
@@ -384,150 +403,214 @@ function makeGraph(width, height, rgb, history, maxFn) {
     return area;
 }
 
+function meminfo() {
+    const m = {};
+    for (const line of readText('/proc/meminfo').split('\n')) {
+        const [k, v] = line.split(':');
+        if (v)
+            m[k.trim()] = parseInt(v, 10) * 1024; // bytes
+    }
+    return m;
+}
+
+function fmtGB(bytes) {
+    return `${(bytes / 1073741824).toFixed(1)} GB`;
+}
+
+function fmtSpeed(bps) {
+    if (bps >= 1048576)
+        return `${(bps / 1048576).toFixed(1)} MB/s`;
+    return `${Math.round(bps / 1024)} KB/s`;
+}
+
+function netTotals() {
+    let rx = 0, tx = 0;
+    const ifaces = [];
+    for (const line of readText('/proc/net/dev').split('\n').slice(2)) {
+        const i = line.indexOf(':');
+        if (i < 0)
+            continue;
+        const name = line.slice(0, i).trim();
+        if (name === 'lo' || /^(docker|veth|br-|virbr|tun|tap)/.test(name))
+            continue;
+        const f = line.slice(i + 1).trim().split(/\s+/).map(Number);
+        rx += f[0] || 0;
+        tx += f[8] || 0;
+        ifaces.push(name);
+    }
+    const route = readText('/proc/net/route').split('\n').slice(1)
+        .map(l => l.split(/\s+/)).find(f => f[1] === '00000000');
+    return {rx, tx, iface: route?.[0] ?? ifaces[0] ?? '?'};
+}
+
+// All temperature sensors the kernel exposes: [{name, c}]
+function allTemps() {
+    const out = [];
+    for (let i = 0; i < 32; i++) {
+        const base = `/sys/class/hwmon/hwmon${i}`;
+        if (!GLib.file_test(base, GLib.FileTest.IS_DIR))
+            continue;
+        const name = readText(`${base}/name`).trim();
+        const t = parseInt(readText(`${base}/temp1_input`), 10);
+        if (t > 0)
+            out.push({name, c: Math.round(t / 1000)});
+    }
+    return out;
+}
+
+const SENSOR_NAMES = {k10temp: 'CPU', zenpower: 'CPU', coretemp: 'CPU', cpu_thermal: 'CPU',
+    acpitz: 'ACPI', nvme: 'SSD', amdgpu: 'GPU', nouveau: 'GPU', iwlwifi_1: 'Wi-Fi'};
+
+// Kali/Vitals-style top bar: one clearly labelled item per value, each with
+// a menu of details. Click a value to see more.
 class TopBarMonitor {
     constructor(cfg) {
         this._cfg = cfg ?? {};
         const items = this._cfg.items ?? ['cpu', 'ram', 'down', 'up', 'temp'];
-        const graphs = this._cfg.graphs !== false;
-        const N = 30;
         this._cpu = new CpuSource();
         this._cpu.read();
-        this._net = {prev: null};
-        this._hist = {cpu: [], down: [], up: []};
+        this._netPrev = null;
         this._tempPath = this._cfg.tempPath ?? findCpuTempPath();
+        this._buttons = [];
+        this._vals = {};
+        this._details = {};
 
-        this.button = new PanelMenu.Button(0.0, 'anchor-widgets-topbar', true);
-        const box = new St.BoxLayout({style: 'spacing: 10px;', y_align: Clutter.ActorAlign.CENTER});
-        this.button.add_child(box);
-        this._labels = {};
-        this._graphs = [];
-
-        const label = (key, minWidth) => {
-            const l = new St.Label({
+        const make = (key, tag, minWidth, detailRows) => {
+            const btn = new PanelMenu.Button(0.0, `anchor-widgets-${key}`, false);
+            // each value in its own small frame (pill), so it reads at a glance
+            const box = new St.BoxLayout({
+                y_align: Clutter.ActorAlign.CENTER,
+                style: 'spacing: 5px; padding: 1px 8px; border-radius: 9px; ' +
+                    'background-color: rgba(255, 255, 255, 0.09); border: 1px solid rgba(255, 255, 255, 0.14);',
+            });
+            btn._awKey = key;
+            box.add_child(new St.Label({
+                text: tag, y_align: Clutter.ActorAlign.CENTER,
+                style: 'font-weight: bold; font-size: 0.8em; opacity: 0.75;',
+            }));
+            const val = new St.Label({
                 y_align: Clutter.ActorAlign.CENTER,
                 style: `font-feature-settings: "tnum"; min-width: ${minWidth}px; text-align: right;`,
             });
-            this._labels[key] = l;
-            return l;
-        };
-        const tag = text => new St.Label({
-            text, y_align: Clutter.ActorAlign.CENTER, style: 'font-weight: bold; opacity: 0.7; font-size: 0.85em;',
-        });
-        const group = (...children) => {
-            const g = new St.BoxLayout({style: 'spacing: 4px;', y_align: Clutter.ActorAlign.CENTER});
-            children.forEach(ch => g.add_child(ch));
-            box.add_child(g);
+            box.add_child(val);
+            btn.add_child(box);
+            this._vals[key] = val;
+            this._details[key] = {};
+            for (const [rk, title] of detailRows) {
+                const mi = new PopupMenu.PopupMenuItem('', {reactive: false});
+                mi.label.set_style('font-feature-settings: "tnum";');
+                this._details[key][rk] = {item: mi, title};
+                btn.menu.addMenuItem(mi);
+            }
+            btn.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            btn.menu.addAction('System Monitor', () => {
+                const app = Shell.AppSystem.get_default().lookup_app('org.gnome.SystemMonitor.desktop') ??
+                    Shell.AppSystem.get_default().lookup_app('gnome-system-monitor.desktop');
+                if (app)
+                    app.activate();
+                else
+                    runAsync(['gnome-system-monitor'], () => {});
+            });
+            btn.menu.connect('open-state-changed', (m, open) => {
+                if (open)
+                    this._update();
+            });
+            this._buttons.push(btn);
         };
 
         for (const it of items) {
-            if (it === 'cpu') {
-                const parts = [tag('CPU')];
-                if (graphs) {
-                    const gr = makeGraph(34, 14, [0.31, 0.76, 0.97], this._hist.cpu, () => 100);
-                    this._graphs.push(gr);
-                    parts.push(gr);
-                }
-                parts.push(label('cpu', 30));
-                group(...parts);
-            } else if (it === 'ram') {
-                group(tag('RAM'), label('ram', 38));
-            } else if (it === 'down' || it === 'up') {
-                const parts = [tag(it === 'down' ? '↓' : '↑')];
-                if (graphs) {
-                    const h = this._hist[it];
-                    const gr = makeGraph(26, 14, it === 'down' ? [0.40, 0.73, 0.42] : [1.0, 0.72, 0.30], h, () => Math.max(...h, 1024));
-                    this._graphs.push(gr);
-                    parts.push(gr);
-                }
-                parts.push(label(it, 36));
-                group(...parts);
-            } else if (it === 'temp' && this._tempPath) {
-                group(tag('°C'), label('temp', 26));
-            }
+            if (it === 'cpu')
+                make('cpu', 'CPU', 34, [['use', 'Load'], ['load', 'Load average'], ['cores', 'Cores'], ['freq', 'Frequency']]);
+            else if (it === 'ram')
+                make('ram', 'RAM', 34, [['used', 'Used'], ['avail', 'Available'], ['total', 'Total'], ['swap', 'Swap']]);
+            else if (it === 'down')
+                make('down', '↓', 62, [['now', 'Download now'], ['total', 'Downloaded since boot'], ['iface', 'Interface']]);
+            else if (it === 'up')
+                make('up', '↑', 62, [['now', 'Upload now'], ['total', 'Uploaded since boot'], ['iface', 'Interface']]);
+            else if (it === 'temp' && this._tempPath)
+                make('temp', 'TEMP', 36, [['sensors', 'Sensors']]);
         }
-        this._N = N;
 
         const pos = this._cfg.position ?? 'right';
         this._update();
-        Main.panel.addToStatusArea('anchor-widgets-topbar', this.button, this._cfg.index ?? 0, pos);
+        // reverse so the items keep the configured order
+        for (const b of [...this._buttons].reverse())
+            Main.panel.addToStatusArea(`anchor-widgets-${b._awKey}`, b, this._cfg.index ?? 0, pos);
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT_IDLE, Math.max(1, this._cfg.interval ?? 2), () => {
             this._update();
             return GLib.SOURCE_CONTINUE;
         });
     }
 
-    _push(arr, v) {
-        arr.push(v);
-        while (arr.length > this._N)
-            arr.shift();
+    _set(key, row, text) {
+        const d = this._details[key]?.[row];
+        if (d)
+            d.item.label.text = `${d.title}:  ${text}`;
     }
 
     _update() {
-        const L = this._labels;
-        const cpuText = this._cpu.read();
-        const cpu = parseInt(cpuText, 10) || 0;
-        this._push(this._hist.cpu, cpu);
-        if (L.cpu)
-            L.cpu.text = `${cpu}%`;
-
-        if (L.ram) {
-            const m = {};
-            for (const line of readText('/proc/meminfo').split('\n')) {
-                const [k, v] = line.split(':');
-                if (v)
-                    m[k.trim()] = parseInt(v, 10);
-            }
+        const V = this._vals;
+        const cpu = parseInt(this._cpu.read(), 10) || 0;
+        if (V.cpu) {
+            V.cpu.text = `${cpu}%`;
+            this._set('cpu', 'use', `${cpu}%`);
+            const la = readText('/proc/loadavg').split(' ').slice(0, 3).join('  ');
+            this._set('cpu', 'load', la || '?');
+            const mhz = readText('/proc/cpuinfo').split('\n').filter(l => l.startsWith('cpu MHz'))
+                .map(l => parseFloat(l.split(':')[1]));
+            this._set('cpu', 'cores', `${mhz.length || GLib.get_num_processors()}`);
+            this._set('cpu', 'freq', mhz.length ? `${(mhz.reduce((a, b) => a + b, 0) / mhz.length / 1000).toFixed(2)} GHz` : '?');
+        }
+        if (V.ram) {
+            const m = meminfo();
             if (m.MemTotal) {
-                const used = (m.MemTotal - (m.MemAvailable ?? m.MemFree)) / 1048576;
-                L.ram.text = `${used.toFixed(1)}G`;
+                const used = m.MemTotal - (m.MemAvailable ?? m.MemFree);
+                V.ram.text = `${Math.round(100 * used / m.MemTotal)}%`;
+                this._set('ram', 'used', `${fmtGB(used)}  (${Math.round(100 * used / m.MemTotal)}%)`);
+                this._set('ram', 'avail', fmtGB(m.MemAvailable ?? m.MemFree));
+                this._set('ram', 'total', fmtGB(m.MemTotal));
+                this._set('ram', 'swap', m.SwapTotal ? `${fmtGB(m.SwapTotal - m.SwapFree)} / ${fmtGB(m.SwapTotal)}` : 'off');
             }
         }
-
-        let rx = 0, tx = 0;
-        for (const line of readText('/proc/net/dev').split('\n').slice(2)) {
-            const i = line.indexOf(':');
-            if (i < 0)
-                continue;
-            const name = line.slice(0, i).trim();
-            if (name === 'lo' || /^(docker|veth|br-|virbr|tun|tap)/.test(name))
-                continue;
-            const f = line.slice(i + 1).trim().split(/\s+/).map(Number);
-            rx += f[0] || 0;
-            tx += f[8] || 0;
-        }
+        const n = netTotals();
         const now = GLib.get_monotonic_time() / 1e6;
         let down = 0, up = 0;
-        const p = this._net.prev;
-        if (p && now > p.t) {
-            down = Math.max(0, rx - p.rx) / (now - p.t);
-            up = Math.max(0, tx - p.tx) / (now - p.t);
+        if (this._netPrev && now > this._netPrev.t) {
+            down = Math.max(0, n.rx - this._netPrev.rx) / (now - this._netPrev.t);
+            up = Math.max(0, n.tx - this._netPrev.tx) / (now - this._netPrev.t);
         }
-        this._net.prev = {rx, tx, t: now};
-        this._push(this._hist.down, down);
-        this._push(this._hist.up, up);
-        if (L.down)
-            L.down.text = fmtRateShort(down);
-        if (L.up)
-            L.up.text = fmtRateShort(up);
-
-        if (L.temp && this._tempPath) {
+        this._netPrev = {...n, t: now};
+        if (V.down) {
+            V.down.text = fmtSpeed(down);
+            this._set('down', 'now', fmtSpeed(down));
+            this._set('down', 'total', fmtGB(n.rx));
+            this._set('down', 'iface', n.iface);
+        }
+        if (V.up) {
+            V.up.text = fmtSpeed(up);
+            this._set('up', 'now', fmtSpeed(up));
+            this._set('up', 'total', fmtGB(n.tx));
+            this._set('up', 'iface', n.iface);
+        }
+        if (V.temp && this._tempPath) {
             const t = parseInt(readText(this._tempPath), 10);
             if (t > 0) {
                 const c = Math.round(t / 1000);
-                L.temp.text = `${c}`;
-                L.temp.set_style(`font-feature-settings: "tnum"; min-width: 26px; text-align: right;${c >= 85 ? ' color: #ff6b57;' : c >= 70 ? ' color: #ffc04d;' : ''}`);
+                V.temp.text = `${c}°C`;
+                V.temp.set_style(`font-feature-settings: "tnum"; min-width: 36px; text-align: right;${c >= 85 ? ' color: #ff6b57;' : c >= 70 ? ' color: #ffc04d;' : ''}`);
             }
+            const list = allTemps().map(x => `${SENSOR_NAMES[x.name] ?? x.name} ${x.c}°C`).join('   ');
+            this._set('temp', 'sensors', list || '?');
         }
-        for (const g of this._graphs)
-            g.queue_repaint();
     }
 
     destroy() {
         if (this._timer)
             GLib.source_remove(this._timer);
         this._timer = 0;
-        this.button?.destroy();
-        this.button = null;
+        for (const b of this._buttons)
+            b.destroy();
+        this._buttons = [];
     }
 }
 
@@ -839,10 +922,10 @@ export default class AnchorWidgets extends Extension {
         return css({
             ...base,
             'background-gradient-direction': 'vertical',
-            'background-gradient-start': s.tintTop ?? (light ? 'rgba(255, 255, 255, 0.34)' : 'rgba(255, 255, 255, 0.16)'),
-            'background-gradient-end': s.tintBottom ?? (light ? 'rgba(255, 255, 255, 0.18)' : 'rgba(255, 255, 255, 0.05)'),
-            'border': s.border ?? '1px solid rgba(255, 255, 255, 0.28)',
-            'box-shadow': s.shadow ?? 'inset 0 1px 0 rgba(255, 255, 255, 0.35)',
+            'background-gradient-start': s.tintTop ?? (light ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.10)'),
+            'background-gradient-end': s.tintBottom ?? (light ? 'rgba(255, 255, 255, 0.10)' : 'rgba(10, 10, 20, 0.10)'),
+            'border': s.border,
+            'box-shadow': s.shadow ?? '0 10px 30px rgba(0, 0, 0, 0.28)',
         });
     }
 
@@ -872,11 +955,89 @@ export default class AnchorWidgets extends Extension {
     }
 
     _makeItem(item, ctx) {
+        const actor = this._makeItemInner(item, ctx);
+        const spec = this._actionFor(item);
+        if (spec)
+            this._setAction(actor, () => this._launch(spec));
+        return actor;
+    }
+
+    // What a tap on an item opens. Config: "action": "calendar" | "clocks" |
+    // "weather" | "power" | "files" | "monitor" | ["app.desktop", "command", ...] | false
+    _actionFor(item) {
+        if (!item || typeof item !== 'object' || item.action === false || item.card)
+            return null;
+        const named = {
+            clocks: ['org.gnome.clocks.desktop', 'gnome-clocks'],
+            weather: ['org.gnome.Weather.desktop', 'gnome-weather'],
+            calendar: ['org.gnome.Calendar.desktop', 'gnome-calendar'],
+            power: ['gnome-power-panel.desktop', 'gnome-control-center power'],
+            files: ['org.gnome.Nautilus.desktop', 'nautilus'],
+            monitor: ['org.gnome.SystemMonitor.desktop', 'gnome-system-monitor.desktop', 'gnome-system-monitor'],
+        };
+        const byType = {clock: 'clocks', weather: 'weather', calendar: 'calendar', battery: 'power'};
+        const a = item.action ?? byType[item.type];
+        if (!a)
+            return null;
+        if (Array.isArray(a))
+            return a;
+        return named[a] ?? [String(a)];
+    }
+
+    // First thing in the list that exists: an installed app (.desktop) or a command.
+    _launch(spec) {
+        const apps = Shell.AppSystem.get_default();
+        for (const s of spec) {
+            if (s.endsWith('.desktop')) {
+                const app = apps.lookup_app(s);
+                if (app) {
+                    app.activate();
+                    return;
+                }
+                continue;
+            }
+            const prog = s.split(/\s+/)[0];
+            if (GLib.find_program_in_path(prog)) {
+                runAsync(['bash', '-c', s], () => {});
+                return;
+            }
+        }
+        Main.notify('Anchor Widgets', `Not installed: ${spec.find(x => !x.endsWith('.desktop')) ?? spec[0]}`);
+    }
+
+    // Tappable actor: pointer cursor on hover; the tap itself is dispatched
+    // from the panel's release handler (see _makeDraggable), so dragging still works.
+    _setAction(actor, fn) {
+        actor._awAction = fn;
+        actor.reactive = true;
+        actor.track_hover = true;
+        actor.connect('notify::hover', () => {
+            try {
+                global.display.set_cursor(actor.hover ? Meta.Cursor.POINTING_HAND : Meta.Cursor.DEFAULT);
+            } catch (e) {
+                // cursor API differs between GNOME versions; purely cosmetic
+            }
+            actor.opacity = actor.hover ? 225 : 255;
+        });
+        actor.connect('destroy', () => {
+            if (actor.hover) {
+                try {
+                    global.display.set_cursor(Meta.Cursor.DEFAULT);
+                } catch (e) {}
+            }
+        });
+    }
+
+    _makeItemInner(item, ctx) {
         if (!item || typeof item !== 'object')
             return new St.Widget();
         if (item.card) {
             const g = this._glassCard(ctx, ctx.s, item.width, item.style ?? {});
-            g.content.add_child(this._makeItem({...item, card: false}, ctx));
+            const inner = {...item, card: false};
+            g.content.add_child(this._makeItemInner(inner, ctx));
+            const spec = this._actionFor(inner);
+            if (spec)
+                this._setAction(g.actor, () => this._launch(spec));
             return g.actor;
         }
         const type = item.type ?? 'text';
@@ -1057,86 +1218,55 @@ export default class AnchorWidgets extends Extension {
     }
 
     _disks(item, ctx, interval) {
-        const box = new St.BoxLayout({x_expand: true, style: 'spacing: 6px;'});
-        this._vertical(box);
+        // a row of rings, like the battery ones: fill = used space
+        const box = new St.BoxLayout({x_expand: true, x_align: Clutter.ActorAlign.CENTER,
+            style: `spacing: ${item.spacing ?? 22}px;`});
         const names = item.names ?? {};
         const size = item.size ?? 13;
+        const ring = Number(item.ring ?? 54);
         let busy = false;
 
         let lastKey = null;
         const draw = disks => {
             // rebuild only when something visible changed (no flicker, no relayout)
             const key = JSON.stringify(disks.map(d => [d.name, d.mounted,
-                Math.round(d.used / 1e9), Math.round(d.size / 1e9), d.status]));
+                Math.round(100 * d.used / (d.size || 1)), d.status]));
             if (key === lastKey)
                 return;
             lastKey = null;
             box.destroy_all_children();
             if (!disks.length) {
                 const l = this._label(ctx, item);
-                l.text = 'no disks';
+                l.text = '\u2014';
                 box.add_child(l);
                 return;
             }
-            for (const [i, d] of disks.entries()) {
+            for (const d of disks.slice(0, item.max ?? 4)) {
                 const pct = d.mounted && d.size ? Math.round(100 * d.used / d.size) : 0;
-                const top = new St.BoxLayout({x_expand: true, style: i ? 'margin-top: 8px;' : ''});
-                const name = this._label(ctx, {}, {size, weight: '600', align: Clutter.ActorAlign.START});
-                name.text = d.name;
-                const info = this._label(ctx, {}, {size: size - 1, align: Clutter.ActorAlign.END, opacity: 0.75});
-                info.text = d.mounted
-                    ? `${fmtSize(d.used)} / ${fmtSize(d.size)}  ·  ${pct}%`
-                    : `${fmtSize(d.size)}  ·  ${d.vault ? names.locked ?? 'locked' : names.unmounted ?? 'not mounted'}`;
-                top.add_child(name);
-                top.add_child(info);
-                if (d.vault && item.vault?.command)
-                    top.add_child(this._vaultSwitch(d.mounted, item, ctx, () => refreshSoon()));
-                box.add_child(top);
-
-                const track = new St.Widget({
-                    x_expand: true,
-                    height: 6,
-                    style: 'border-radius: 3px; background-color: rgba(255, 255, 255, 0.16);',
-                });
-                const color = pct >= 90 ? '#ff6b57' : pct >= 75 ? '#ffc04d' : item.accent ?? '#ffffff';
-                const fill = new St.Widget({
-                    height: 6,
-                    width: 0,
-                    style: `border-radius: 3px; background-color: ${color};`,
-                });
-                track.add_child(fill);
-                track.connect('notify::width', () => {
-                    fill.width = Math.round(track.width * pct / 100);
-                });
-                box.add_child(track);
-
                 const st = d.status ?? {};
-                const parts = [];
-                const model = shortModel(d.model);
-                if (model && model !== d.name)
-                    parts.push(model);
-                let bad = false;
-                if (st.warning || st.failing) {
-                    parts.push(`\u26a0 ${names.warning ?? 'warning'}`);
-                    bad = true;
-                } else if (st.health !== undefined) {
-                    parts.push(`${names.health ?? 'health'} ${st.health}%`);
-                    bad = st.health < 20;
-                } else if (st.kind === 'ata') {
-                    parts.push('SMART OK');
+                const bad = st.warning || st.failing || (st.health !== undefined && st.health < 20) ||
+                    (st.tempC !== undefined && st.tempC >= 70);
+                const rgb = bad || pct >= 90 ? [1.0, 0.27, 0.23] : pct >= 75 ? [1.0, 0.75, 0.3] : [1, 1, 1];
+                let icons = ['drive-harddisk-solidstate-symbolic', 'drive-harddisk-symbolic'];
+                let sub = d.mounted ? `${pct}%` : names.unmounted ?? 'off';
+                if (d.vault) {
+                    icons = d.mounted ? ['changes-allow-symbolic'] : ['changes-prevent-symbolic'];
+                    if (!d.mounted)
+                        sub = names.locked ?? 'locked';
                 }
-                if (st.tempC !== undefined) {
-                    parts.push(`${st.tempC}\u00b0C`);
-                    bad ||= st.tempC >= 70;
+                if (bad)
+                    sub = `\u26a0 ${sub}`;
+                const cell = this._ring(ctx, {pct, rgb, icons, label: d.name, sub, ring, size});
+                // tap: the vault locks/unlocks, other disks open in Files
+                if (d.vault && item.vault?.command) {
+                    this._setAction(cell, () => runAsync(['bash', '-c', item.vault.command], () => {
+                        if (ctx.gen === this._gen)
+                            refreshSoon();
+                    }));
+                } else if (d.mounted && d.mp) {
+                    this._setAction(cell, () => this._launch([`xdg-open ${GLib.shell_quote(d.mp)}`]));
                 }
-                if (parts.length) {
-                    const line = this._label(ctx, {}, {
-                        size: size - 2, align: Clutter.ActorAlign.START, opacity: bad ? 1 : 0.6,
-                        color: bad ? '#ff8a7a' : undefined,
-                    });
-                    line.text = parts.join('  \u00b7  ');
-                    box.add_child(line);
-                }
+                box.add_child(cell);
             }
             lastKey = key;
         };
@@ -1203,6 +1333,53 @@ export default class AnchorWidgets extends Extension {
         return box;
     }
 
+    // One Apple-style ring: track + arc for pct, an icon inside, label(s) below.
+    _ring(ctx, {pct, rgb = [1, 1, 1], icons, label, labelColor, sub, ring = 54, thick = 5, size = 13}) {
+        const cell = new St.BoxLayout({x_align: Clutter.ActorAlign.CENTER, style: 'spacing: 5px;'});
+        this._vertical(cell);
+        const stack = new St.Widget({layout_manager: new Clutter.BinLayout(), width: ring, height: ring,
+            x_align: Clutter.ActorAlign.CENTER});
+        const area = new St.DrawingArea({width: ring, height: ring});
+        const value = Math.max(0, Math.min(100, pct ?? 0));
+        area.connect('repaint', a => {
+            const cr = a.get_context();
+            const [w, h] = a.get_surface_size();
+            const sc = w / ring;
+            const rad = (Math.min(w, h) - thick * sc) / 2;
+            cr.setLineWidth(thick * sc);
+            cr.setLineCap(1); // round
+            cr.setSourceRGBA(1, 1, 1, 0.18);
+            cr.arc(w / 2, h / 2, rad, 0, 2 * Math.PI);
+            cr.stroke();
+            if (value > 0) {
+                cr.setSourceRGBA(rgb[0], rgb[1], rgb[2], 1);
+                const start = -Math.PI / 2;
+                cr.arc(w / 2, h / 2, rad, start, start + 2 * Math.PI * value / 100);
+                cr.stroke();
+            }
+            cr.$dispose();
+        });
+        const icon = new St.Icon({
+            gicon: Gio.ThemedIcon.new_from_names(icons),
+            icon_size: Math.round(ring * 0.36),
+            x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
+            style: 'color: #ffffff;',
+        });
+        stack.add_child(area);
+        stack.add_child(icon);
+        cell.add_child(stack);
+        const l = this._label(ctx, {}, {size, weight: '600', align: Clutter.ActorAlign.CENTER, expand: false,
+            color: labelColor});
+        l.text = label;
+        cell.add_child(l);
+        if (sub) {
+            const s2 = this._label(ctx, {}, {size: size - 2, align: Clutter.ActorAlign.CENTER, expand: false, opacity: 0.65});
+            s2.text = sub;
+            cell.add_child(s2);
+        }
+        return cell;
+    }
+
     // Apple-style battery rings: laptop + Bluetooth devices from UPower.
     _batteries(item, ctx, interval) {
         const box = new St.BoxLayout({
@@ -1218,48 +1395,15 @@ export default class AnchorWidgets extends Extension {
         let busy = false;
 
         const makeRing = d => {
-            const cell = new St.BoxLayout({x_align: Clutter.ActorAlign.CENTER, style: 'spacing: 6px;'});
-            this._vertical(cell);
-            const stack = new St.Widget({layout_manager: new Clutter.BinLayout(), width: ring, height: ring});
-            const area = new St.DrawingArea({width: ring, height: ring});
             const pct = Math.max(0, Math.min(100, d.pct));
             const charging = d.state === 1 || d.state === 4 || d.state === 5;
-            const [r, g, b] = charging ? [0.20, 0.84, 0.40]
-                : pct <= 20 ? [1.0, 0.27, 0.23] : [1, 1, 1];
-            area.connect('repaint', a => {
-                const cr = a.get_context();
-                const [w, h] = a.get_surface_size();
-                const sc = w / ring;
-                const rad = (Math.min(w, h) - thick * sc) / 2;
-                cr.setLineWidth(thick * sc);
-                cr.setLineCap(1); // round
-                cr.setSourceRGBA(1, 1, 1, 0.18);
-                cr.arc(w / 2, h / 2, rad, 0, 2 * Math.PI);
-                cr.stroke();
-                if (pct > 0) {
-                    cr.setSourceRGBA(r, g, b, 1);
-                    const start = -Math.PI / 2;
-                    cr.arc(w / 2, h / 2, rad, start, start + 2 * Math.PI * pct / 100);
-                    cr.stroke();
-                }
-                cr.$dispose();
+            return this._ring(ctx, {
+                pct, ring, thick, size,
+                rgb: charging ? [0.20, 0.84, 0.40] : pct <= 20 ? [1.0, 0.27, 0.23] : [1, 1, 1],
+                icons: [...(UPOWER_ICONS[d.type] ?? []), 'battery-symbolic'],
+                label: `${charging ? '\u26a1' : ''}${Math.round(pct)}%`,
+                labelColor: charging ? 'rgb(51, 214, 102)' : undefined,
             });
-            const names = [...(UPOWER_ICONS[d.type] ?? []), 'battery-symbolic'];
-            const icon = new St.Icon({
-                gicon: Gio.ThemedIcon.new_from_names(names),
-                icon_size: Math.round(ring * 0.36),
-                x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
-                style: 'color: #ffffff;',
-            });
-            stack.add_child(area);
-            stack.add_child(icon);
-            const label = this._label(ctx, {}, {size, weight: '600', align: Clutter.ActorAlign.CENTER, expand: false});
-            label.text = `${charging ? '\u26a1' : ''}${Math.round(pct)}%`;
-            if (charging)
-                label.set_style(`${label.get_style()} color: rgb(51, 214, 102);`);
-            cell.add_child(stack);
-            cell.add_child(label);
-            return cell;
         };
 
         const draw = devices => {
@@ -1332,55 +1476,6 @@ export default class AnchorWidgets extends Extension {
         };
         this._every(interval, fetch, ctx.gen);
         return box;
-    }
-
-    // iOS-style switch: green = vault open, grey = locked. Clicking runs the
-    // vault command (it locks, or asks for the password and unlocks).
-    _vaultSwitch(open, item, ctx, after) {
-        const W = 38, H = 22, K = 18;
-        const track = new St.Widget({
-            width: W, height: H, y_align: Clutter.ActorAlign.CENTER,
-            style: `border-radius: ${H / 2}px; margin-left: 8px; background-color: ${open ? 'rgb(52, 199, 89)' : 'rgba(255, 255, 255, 0.22)'};`,
-        });
-        const knob = new St.Widget({
-            width: K, height: K, y: (H - K) / 2, x: open ? W - K - 2 : 2,
-            style: `border-radius: ${K / 2}px; background-color: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);`,
-        });
-        track.add_child(knob);
-        let busy = false;
-        const toggle = () => {
-            if (busy)
-                return;
-            busy = true;
-            // the "click": slide the knob right away, the real state follows
-            knob.ease({x: open ? 2 : W - K - 2, duration: 180, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
-            runAsync(['bash', '-c', item.vault.command], () => {
-                busy = false;
-                if (ctx.gen === this._gen)
-                    after();
-            });
-        };
-        track.reactive = true;
-        track.track_hover = true;
-        track._awToggle = toggle; // used by tests
-        let pressed = false;
-        track.connect('button-press-event', () => {
-            pressed = true;
-            return Clutter.EVENT_STOP; // no drag from the switch
-        });
-        track.connect('button-release-event', (a2, ev) => {
-            if (!pressed)
-                return Clutter.EVENT_PROPAGATE; // the press began elsewhere (e.g. a drag)
-            pressed = false;
-            if (ev.get_button() === Clutter.BUTTON_PRIMARY)
-                toggle();
-            return Clutter.EVENT_STOP;
-        });
-        track.connect('leave-event', () => {
-            pressed = false;
-            return Clutter.EVENT_PROPAGATE;
-        });
-        return track;
     }
 
     _weather(item, ctx, interval) {
@@ -1488,10 +1583,25 @@ export default class AnchorWidgets extends Extension {
             this._dragTo(p, x, y);
             return Clutter.EVENT_STOP;
         });
-        a.connect('button-release-event', () => {
+        a.connect('button-release-event', (actor, ev) => {
             if (!p.drag)
                 return Clutter.EVENT_PROPAGATE;
+            const moved = p.drag.moved;
             this._dragEnd(p);
+            if (!moved) {
+                // a tap, not a drag: run the action of whatever is under the pointer
+                const [x, y] = ev.get_coords();
+                let t = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, x, y);
+                while (t && t !== a && !t._awAction)
+                    t = t.get_parent();
+                if (t?._awAction) {
+                    try {
+                        t._awAction();
+                    } catch (e) {
+                        console.error(`[anchor-widgets] action: ${e}`);
+                    }
+                }
+            }
             return Clutter.EVENT_STOP;
         });
     }

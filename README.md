@@ -51,6 +51,7 @@ Item types:
 | `row` | items side by side | `items` |
 | `separator` | thin line | `color` |
 | `column` | items stacked vertically | `items`, `spacing` |
+| `disk` rings | every physical disk as a ring (used space), health/temperature turn it red; tap opens the disk in Files, the vault ring locks/unlocks | `vault`, `names`, `ring` |
 | `battery` | Apple-style rings for the laptop battery and Bluetooth devices (UPower); green + bolt while charging, red at 20% and below | `ring`, `thickness`, `max` |
 
 Any item can get `"card": true` (+ optional `width`, `style`) to become its own
@@ -101,6 +102,13 @@ loads it instead of the system one):
 If the installed DING differs from what the patch expects, nothing is changed
 and the widgets fall back to reserving a strip. After a DING update the patch
 is re-applied on the next `install.sh`. Undo: `python3 ding-patch/apply.py --remove`.
+
+## Tap actions
+
+Tap a widget to open its app: clock → Clocks, weather → Weather, date and
+calendar → Calendar, battery → power settings, disk → Files. Override with
+`"action"` on an item: a name (`clocks`, `weather`, `calendar`, `power`,
+`files`, `monitor`), a list of `.desktop` ids / commands, or `false`.
 
 ## Top bar monitor
 

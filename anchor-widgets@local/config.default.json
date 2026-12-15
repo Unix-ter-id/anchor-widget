@@ -68,7 +68,8 @@
                   "size": 15,
                   "capitalize": true,
                   "opacity": 0.8,
-                  "align": "start"
+                  "align": "start",
+                  "action": "calendar"
                 }
               ]
             },
@@ -83,14 +84,14 @@
               "type": "disk",
               "card": true,
               "width": 300,
-              "size": 13,
               "names": {
                 "system": "Система",
                 "unmounted": "не підключено",
                 "health": "здоров’я",
                 "warning": "увага",
                 "locked": "закрито"
-              }
+              },
+              "ring": 50
             }
           ]
         }
