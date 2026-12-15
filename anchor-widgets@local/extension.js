@@ -626,6 +626,8 @@ export default class AnchorWidgets extends Extension {
         this._config = null;
 
         this._positions = this._readPositions();
+        this._enableAltF4();
+        this._enableSwipe();
         this._ensureConfig();
         this._load();
 
@@ -672,6 +674,8 @@ export default class AnchorWidgets extends Extension {
             GLib.source_remove(this._postPlaceId);
         this._postPlaceId = 0;
         this._clear();
+        this._disableAltF4();
+        this._disableSwipe();
         this._clearIconMargins();
         if (this._reservedText && this._reservedText !== '[]')
             this._writeReserved([]);
@@ -685,6 +689,112 @@ export default class AnchorWidgets extends Extension {
         this._fileMonitor = this._themeContext = null;
         this._placeId = this._reloadId = 0;
         this._panels = this._timers = this._config = null;
+    }
+
+    // ----- Alt+F4 like on Windows -----
+    // In a window: close it. On the desktop (no window, or the desktop-icons
+    // window focused): open the power-off dialog.
+
+    _enableAltF4() {
+        try {
+            this._settings = this.getSettings();
+            const wm = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.keybindings'});
+            // mutter would otherwise close the desktop-icons window itself;
+            // disable() always gives <Alt>F4 back to the normal close action
+            const close = wm.get_strv('close');
+            if (close.includes('<Alt>F4'))
+                wm.set_strv('close', close.filter(k => k !== '<Alt>F4'));
+            this._wmKeys = wm;
+            Main.wm.addKeybinding('close-or-power-off', this._settings, Meta.KeyBindingFlags.NONE,
+                Shell.ActionMode.NORMAL, () => this._closeOrPowerOff());
+            this._altF4 = true;
+        } catch (e) {
+            console.error(`[anchor-widgets] Alt+F4: ${e}`);
+        }
+    }
+
+    _disableAltF4() {
+        if (this._altF4)
+            Main.wm.removeKeybinding('close-or-power-off');
+        this._altF4 = false;
+        if (this._wmKeys) {
+            const now = this._wmKeys.get_strv('close');
+            if (!now.includes('<Alt>F4'))
+                this._wmKeys.set_strv('close', [...now, '<Alt>F4']);
+        }
+        this._wmKeys = null;
+        this._settings = null;
+    }
+
+    _closeOrPowerOff() {
+        const w = global.display.focus_window;
+        const closable = w && !this._isDesktopIconsWindow(w) &&
+            w.get_window_type() !== Meta.WindowType.DESKTOP && w.can_close();
+        if (closable) {
+            w.delete(global.get_current_time());
+            return;
+        }
+        runAsync(['gnome-session-quit', '--power-off'], () => {});
+    }
+
+    // ----- 4/5-finger swipe: down = show desktop, up = bring windows back -----
+
+    _enableSwipe() {
+        this._swipe = null;
+        this._hidden = [];
+        this._swipeId = global.stage.connect('captured-event', (stage, ev) => {
+            if (ev.type() !== Clutter.EventType.TOUCHPAD_SWIPE)
+                return Clutter.EVENT_PROPAGATE;
+            if (ev.get_touchpad_gesture_finger_count() < 4)
+                return Clutter.EVENT_PROPAGATE; // 3-finger GNOME gestures stay as they are
+            if (Main.overview.visible || Main.modalCount > 0)
+                return Clutter.EVENT_PROPAGATE;
+            const phase = ev.get_gesture_phase();
+            if (phase === Clutter.TouchpadGesturePhase.BEGIN) {
+                this._swipe = {dx: 0, dy: 0};
+            } else if (phase === Clutter.TouchpadGesturePhase.UPDATE && this._swipe) {
+                const [dx, dy] = ev.get_gesture_motion_delta_unaccelerated();
+                this._swipe.dx += dx;
+                this._swipe.dy += dy;
+            } else if (phase === Clutter.TouchpadGesturePhase.END && this._swipe) {
+                this._swipeDone(this._swipe.dx, this._swipe.dy);
+                this._swipe = null;
+            } else {
+                this._swipe = null; // cancelled
+            }
+            return Clutter.EVENT_STOP;
+        });
+    }
+
+    _disableSwipe() {
+        if (this._swipeId)
+            global.stage.disconnect(this._swipeId);
+        this._swipeId = 0;
+        this._swipe = null;
+        this._hidden = [];
+    }
+
+    _swipeDone(dx, dy) {
+        if (Math.abs(dy) < 60 || Math.abs(dy) < Math.abs(dx))
+            return;
+        const ws = global.workspace_manager.get_active_workspace();
+        if (dy > 0) {
+            // down: minimize every normal window on this workspace
+            const wins = ws.list_windows().filter(w => !w.minimized && !w.skip_taskbar &&
+                !this._isDesktopIconsWindow(w) &&
+                [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG]
+                    .includes(w.get_window_type()));
+            if (!wins.length)
+                return;
+            this._hidden = wins;
+            wins.forEach(w => w.minimize());
+        } else {
+            // up: bring back what the last swipe down hid
+            const t = global.get_current_time();
+            this._hidden.filter(w => w.get_workspace?.() && w.minimized).forEach(w => w.unminimize());
+            this._hidden.at(-1)?.activate?.(t);
+            this._hidden = [];
+        }
     }
 
     // ----- config -----
@@ -841,12 +951,15 @@ export default class AnchorWidgets extends Extension {
         const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT_IDLE, 5, () => {
             if (gen !== this._gen)
                 return GLib.SOURCE_REMOVE;
+            // only re-blur when something changed (a forced refresh here made the glass blink)
             this._queuePlace();
-            this._syncClones(true);
             return GLib.SOURCE_CONTINUE;
         });
         this._timers.push(id);
         this._queuePlace();
+        // right after (re)enable the wallpaper copy may not be ready yet: refresh a few times
+        for (const ms of [800, 2500, 6000])
+            this._once(ms, () => this._syncClones(true));
     }
 
     // A frosted card: [blurred wallpaper copy, rounded mask] under a tinted box.

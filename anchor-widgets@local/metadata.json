@@ -2,7 +2,15 @@
   "uuid": "anchor-widgets@local",
   "name": "Anchor Widgets",
   "description": "Desktop widgets anchored to a monitor corner. They keep their place when monitors are connected, disconnected or rearranged. Config: ~/.config/anchor-widgets/config.json (reloads live).",
-  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
   "url": "https://github.com/Unix-ter-id/anchor-widget",
-  "version": 1
+  "version": 1,
+  "settings-schema": "org.gnome.shell.extensions.anchor-widgets"
 }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.anchor-widgets" path="/org/gnome/shell/extensions/anchor-widgets/">
+    <key name="close-or-power-off" type="as">
+      <default><![CDATA[['<Alt>F4']]]></default>
+      <summary>Close the focused window, or open the power-off dialog on the desktop</summary>
+    </key>
+  </schema>
+</schemalist>

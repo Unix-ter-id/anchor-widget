@@ -18,6 +18,7 @@ done
 
 mkdir -p "$DEST" "$(dirname "$CONF")"
 cp "$SRC"/metadata.json "$SRC"/extension.js "$SRC"/stylesheet.css "$SRC"/config.default.json "$DEST"/
+mkdir -p "$DEST/schemas" && cp "$SRC"/schemas/*.xml "$DEST/schemas/" && glib-compile-schemas "$DEST/schemas"
 if [ "$1" = "--reset-config" ] && [ -f "$CONF" ]; then
   mv "$CONF" "$CONF.bak.$(date +%Y%m%d-%H%M%S)"
   echo "Old config saved next to it as config.json.bak.*"
