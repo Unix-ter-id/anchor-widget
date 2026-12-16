@@ -878,8 +878,43 @@ export default class AnchorWidgets extends Extension {
 
     // ----- building -----
 
+    // Scripts (vault, file server) touch $XDG_RUNTIME_DIR/anchor-widgets/poke after
+    // they change something, so a hotkey shows up in the widget at once, not at the next poll.
+    _onPoke(fn) {
+        (this._pokers ??= []).push(fn);
+        if (this._pokeMon)
+            return;
+        try {
+            const dir = Gio.File.new_for_path(`${GLib.get_user_runtime_dir()}/anchor-widgets`);
+            try {
+                dir.make_directory_with_parents(null);
+            } catch (e) {
+                // already there
+            }
+            this._pokeMon = dir.get_child('poke').monitor_file(Gio.FileMonitorFlags.NONE, null);
+            this._pokeMon.set_rate_limit(100);
+            this._pokeMon.connect('changed', (m, f, o, ev) => {
+                if (ev !== Gio.FileMonitorEvent.CHANGES_DONE_HINT && ev !== Gio.FileMonitorEvent.CREATED &&
+                    ev !== Gio.FileMonitorEvent.ATTRIBUTE_CHANGED)
+                    return;
+                for (const h of [...(this._pokers ?? [])]) {
+                    try {
+                        h();
+                    } catch (e) {
+                        console.error(`[anchor-widgets] poke: ${e}`);
+                    }
+                }
+            });
+        } catch (e) {
+            console.error(`[anchor-widgets] poke monitor: ${e}`);
+        }
+    }
+
     _clear() {
         this._gen++;
+        this._pokers = [];
+        this._pokeMon?.cancel();
+        this._pokeMon = null;
         for (const id of this._timers ?? [])
             GLib.source_remove(id);
         this._timers = [];
@@ -1206,6 +1241,8 @@ export default class AnchorWidgets extends Extension {
             return this._calendar(item, ctx, interval);
         case 'disk':
             return this._disks(item, ctx, interval);
+        case 'controls':
+            return this._controls(item, ctx, Number(item.interval ?? 3));
         case 'weather':
             return this._weather(item, ctx, interval);
         case 'cpu': {
@@ -1385,7 +1422,8 @@ export default class AnchorWidgets extends Extension {
                 if (vaultCmd) {
                     // the switch toggles; tapping the ring unlocks a locked vault
                     // (password or fingerprint) or opens an open one in Files
-                    cell.add_child(this._vaultSwitch(d.mounted, item, ctx, () => refreshSoon()));
+                    if (item.vault.switch === true)
+                        cell.add_child(this._vaultSwitch(d.mounted, item, ctx, () => refreshSoon()));
                     if (d.mounted && d.mp)
                         this._setAction(cell, () => this._launch([`xdg-open ${GLib.shell_quote(d.mp)}`]));
                     else
@@ -1431,6 +1469,10 @@ export default class AnchorWidgets extends Extension {
                 });
             }
         };
+        this._onPoke(() => {
+            refresh();
+            refreshSoon();
+        });
         this._every(interval, refresh = () => {
             if (busy)
                 return;
@@ -1461,6 +1503,91 @@ export default class AnchorWidgets extends Extension {
             });
         }, ctx.gen);
         return box;
+    }
+
+    // A row of switch tiles. Each control: {name, icon, status, command, on, off}.
+    // "status" prints "on|open ..." or "off|locked ..."; words after the first are shown
+    // under the name. A tap flips the tile at once, runs "command", then reads the real state.
+    _controls(item, ctx, interval) {
+        const cols = Math.max(1, item.columns ?? 3);
+        const width = (item.width ?? 300) - 2 * (item.style?.padding ?? 16) - 4;
+        const tileW = Math.floor(width / cols);
+        const box = new St.BoxLayout({x_expand: true, style: 'spacing: 0px;'});
+        const list = (item.items ?? []).filter(c => c && typeof c === 'object');
+        for (const c of list)
+            box.add_child(this._controlTile(c, ctx, tileW, interval));
+        // keep the free slots as empty space for future buttons
+        for (let i = list.length; i < cols; i++)
+            box.add_child(new St.Widget({width: tileW}));
+        return box;
+    }
+
+    _controlTile(c, ctx, tileW, interval) {
+        const tile = new St.BoxLayout({width: tileW, style: 'spacing: 5px; padding: 2px 0;'});
+        this._vertical(tile);
+        const disc = new St.Bin({
+            width: 44, height: 44, x_align: Clutter.ActorAlign.CENTER,
+            style: 'border-radius: 22px;',
+        });
+        const icon = new St.Icon({icon_size: 22, style: 'color: #ffffff;'});
+        disc.set_child(icon);
+        const name = this._label(ctx, {}, {size: 13, weight: '700', align: Clutter.ActorAlign.CENTER, expand: false});
+        name.text = c.name ?? '';
+        const sub = this._label(ctx, {}, {size: 11, opacity: 0.7, align: Clutter.ActorAlign.CENTER, expand: false});
+        sub.clutter_text.ellipsize = 3; // END
+        sub.style = `${sub.style ?? ''} max-width: ${tileW - 4}px;`;
+        const W = 38, H = 22, K = 18;
+        const track = new St.Widget({width: W, height: H, x_align: Clutter.ActorAlign.CENTER, style: `border-radius: ${H / 2}px;`});
+        const knob = new St.Widget({width: K, height: K, y: (H - K) / 2, x: 2,
+            style: `border-radius: ${K / 2}px; background-color: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);`});
+        track.add_child(knob);
+        for (const a of [disc, name, sub, track])
+            tile.add_child(a);
+
+        let on = null, busy = false, polling = false;
+        const show = (state, text, animate = true) => {
+            on = state;
+            const green = 'rgb(52, 199, 89)';
+            track.style = `border-radius: ${H / 2}px; background-color: ${state ? green : 'rgba(255, 255, 255, 0.22)'};`;
+            disc.style = `border-radius: 22px; background-color: ${state ? green : 'rgba(255, 255, 255, 0.14)'};`;
+            icon.gicon = Gio.ThemedIcon.new_from_names([state ? c.iconOn ?? c.icon : c.iconOff ?? c.icon, c.icon ?? 'emblem-system-symbolic']);
+            const x = state ? W - K - 2 : 2;
+            if (animate)
+                knob.ease({x, duration: 160, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+            else
+                knob.x = x;
+            sub.text = text ?? (state ? c.on ?? 'on' : c.off ?? 'off');
+        };
+        tile._awShow = show; // for tests
+        const read = () => {
+            if (busy || polling || !c.status)
+                return;
+            polling = true;
+            runAsync(['bash', '-c', c.status], out => {
+                polling = false;
+                if (ctx.gen !== this._gen || busy)
+                    return;
+                const words = (out ?? '').trim().split(/\s+/);
+                const state = ['on', 'open', 'active'].includes(words[0]);
+                const extra = words.slice(1).join(' ');
+                show(state, extra || undefined, on !== null);
+            });
+        };
+        show(false, '\u2026', false);
+        this._setAction(tile, () => {
+            if (busy || !c.command)
+                return;
+            busy = true;
+            show(!on, '\u2026');   // instant feedback
+            runAsync(['bash', '-c', c.command], () => {
+                busy = false;
+                if (ctx.gen === this._gen)
+                    read();
+            });
+        });
+        this._onPoke(read);
+        this._every(interval, read, ctx.gen);
+        return tile;
     }
 
     // iOS-style switch under the vault ring: green = open, grey = locked.
