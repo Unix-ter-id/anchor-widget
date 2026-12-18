@@ -1,2 +1,4 @@
+*.pyc
 *.zip
+__pycache__/
 anchor-widgets@local/schemas/gschemas.compiled

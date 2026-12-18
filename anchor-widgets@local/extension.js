@@ -47,6 +47,11 @@ function capitalize(t) {
     return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 }
 
+// names under the round buttons unless a control says "label": false
+function showName(c) {
+    return c.label !== false;
+}
+
 function fmtTraffic(b) {
     if (b < 1024)
         return `${b} B`;
@@ -129,9 +134,9 @@ vec4 col = texture2D(cogl_sampler0, uv);
 float l = dot(col.rgb, vec3(0.299, 0.587, 0.114));
 col.rgb = mix(vec3(l), col.rgb, 1.35) * 1.03;
 vec2 n = normalize(p - size * 0.5 + vec2(0.0001));
-float light = 0.45 + 0.55 * max(dot(n, normalize(vec2(-0.6, -0.8))), 0.0);
-float rim = 1.0 - smoothstep(0.0, 1.8, dEdge);
-col.rgb += (rim * light * 0.65 + t * t * 0.07) * col.a;
+float light = 0.75 + 0.25 * max(dot(n, normalize(vec2(-0.6, -0.8))), 0.0);
+float rim = 1.0 - smoothstep(0.0, 1.4, dEdge);
+col.rgb += (rim * light * 0.30 + t * t * 0.04) * col.a;
 cogl_color_out = col * mask;
 `;
 
@@ -156,7 +161,7 @@ class AnchorWidgetsCornerEffect extends Shell.GLSLEffect {
     setSize(w, h) {
         this.set_uniform_float(this._rLoc, 1, [this._radius]);
         this.set_uniform_float(this._eLoc, 1, [Math.min(22, Math.min(w, h) / 3)]);
-        this.set_uniform_float(this._sLoc, 1, [14]);
+        this.set_uniform_float(this._sLoc, 1, [5]); // gentle lens: strong values streak the edges
         this.set_uniform_float(this._wLoc, 1, [w]);
         this.set_uniform_float(this._hLoc, 1, [h]);
         this.queue_repaint();
@@ -890,6 +895,28 @@ export default class AnchorWidgets extends Extension {
 
     // ----- building -----
 
+    // Text in the top bar and in the widgets is never selectable, and a stray selection is cleared.
+    _noSelect() {
+        const walk = a => {
+            if (a instanceof Clutter.Text) {
+                if (a.selectable)
+                    a.selectable = false;
+                if (a.get_selection_bound?.() !== -1 && a.get_selection_bound?.() !== a.get_cursor_position?.())
+                    a.set_selection(-1, -1);
+            }
+            for (const c of a.get_children())
+                walk(c);
+        };
+        try {
+            walk(Main.panel);
+            for (const p of this._panels ?? [])
+                if (!p.dead)
+                    walk(p.actor);
+        } catch (e) {
+            console.error(`[anchor-widgets] noSelect: ${e}`);
+        }
+    }
+
     // Scripts (vault, file server) touch $XDG_RUNTIME_DIR/anchor-widgets/poke after
     // they change something, so a hotkey shows up in the widget at once, not at the next poll.
     _onPoke(fn) {
@@ -982,8 +1009,12 @@ export default class AnchorWidgets extends Extension {
             let outer, content;
             if (framed) {
                 // one big glass frame around everything; "frameStyle" tunes it
-                const fs = pcfg.frameStyle ?? {};
-                const g = this._glassCard(ctx, s, pcfg.width, {padding: 14, spacing: pcfg.gap ?? 12, ...fs});
+                const fs = {...(pcfg.frameStyle ?? {})};
+                const pad = Number(fs.padding ?? 14);
+                // concentric corners: outer radius = inner radius + the gap between them
+                fs.radius = Number(s.radius ?? (glass ? 28 : 18)) + pad;
+                ctx.inFrame = true;
+                const g = this._glassCard(ctx, s, pcfg.width, {padding: pad, spacing: pcfg.gap ?? 12, ...fs});
                 outer = g.actor;
                 content = g.content;
                 if (pcfg.direction === 'row') {
@@ -1009,11 +1040,18 @@ export default class AnchorWidgets extends Extension {
             // window going away with it inside, a shell hiccup), build everything again
             outer.connect('destroy', () => {
                 panel.dead = true;
-                if (gen === this._gen)
-                    this._once(400, () => {
-                        if (gen === this._gen)
-                            this._load();
-                    });
+                if (gen !== this._gen)
+                    return; // our own clean-up
+                // forget it at once: nothing may touch a destroyed actor (that can crash the shell)
+                const i = this._panels?.indexOf(panel) ?? -1;
+                if (i >= 0)
+                    this._panels.splice(i, 1);
+                // a new generation stops every timer that still points at the destroyed widgets
+                const next = ++this._gen;
+                this._once(400, () => {
+                    if (next === this._gen)
+                        this._load();
+                });
             });
             outer.connect('notify::width', () => this._queuePlace());
             outer.connect('notify::height', () => this._queuePlace());
@@ -1026,9 +1064,10 @@ export default class AnchorWidgets extends Extension {
         const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT_IDLE, 5, () => {
             if (gen !== this._gen)
                 return GLib.SOURCE_REMOVE;
+            this._noSelect();
             // a panel that fell out of the stage (its parent went away) goes back to the wallpaper layer
             const bg = Main.layoutManager._backgroundGroup;
-            for (const p of this._panels) {
+            for (const p of this._panels.filter(x => !x.dead)) {
                 if (!p.dead && !p.actor.get_stage()) {
                     p.actor.get_parent()?.remove_child(p.actor);
                     bg.add_child(p.actor);
@@ -1121,7 +1160,7 @@ export default class AnchorWidgets extends Extension {
             'background-gradient-start': s.tintTop ?? (light ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.10)'),
             'background-gradient-end': s.tintBottom ?? (light ? 'rgba(255, 255, 255, 0.10)' : 'rgba(10, 10, 20, 0.10)'),
             'border': s.border,
-            'box-shadow': s.shadow ?? '0 10px 30px rgba(0, 0, 0, 0.28)',
+            'box-shadow': s.shadow ?? (s._inner ? '0 3px 10px rgba(0, 0, 0, 0.16)' : '0 10px 30px rgba(0, 0, 0, 0.28)'),
         });
     }
 
@@ -1152,8 +1191,11 @@ export default class AnchorWidgets extends Extension {
 
     _makeItem(item, ctx) {
         const actor = this._makeItemInner(item, ctx);
-        if (item?.expand)
+        if (item?.expand) {
             actor.y_expand = true; // take the free height in a column
+            if (item.center)
+                actor._awCenter?.(); // content in the middle of it
+        }
         const spec = this._actionFor(item);
         if (spec)
             this._setAction(actor, () => this._launch(spec));
@@ -1230,9 +1272,14 @@ export default class AnchorWidgets extends Extension {
         if (!item || typeof item !== 'object')
             return new St.Widget();
         if (item.card) {
-            const g = this._glassCard(ctx, ctx.s, item.width, item.style ?? {});
-            const inner = {...item, card: false};
-            g.content.add_child(this._makeItemInner(inner, ctx));
+            const g = this._glassCard(ctx, ctx.s, item.width, {...(item.style ?? {}), ...(ctx.inFrame ? {_inner: true} : {})});
+            const inner = {...item, card: false, expand: false};
+            const child = this._makeItemInner(inner, ctx);
+            g.content.add_child(child);
+            g.actor._awCenter = () => {
+                child.y_expand = true;
+                child.y_align = Clutter.ActorAlign.CENTER;
+            };
             const spec = this._actionFor(inner);
             if (spec)
                 this._setAction(g.actor, () => this._launch(spec));
@@ -1789,6 +1836,12 @@ export default class AnchorWidgets extends Extension {
         const icon = new St.Icon({icon_size: compact ? 22 : 22, style: 'color: #ffffff;'});
         disc.set_child(icon);
         tile.add_child(disc);
+        if (compact && c.name && showName(c)) {
+            const cap = this._label(ctx, {}, {size: 11, weight: '600', opacity: 0.85, align: Clutter.ActorAlign.CENTER, expand: false});
+            cap.text = c.name;
+            tile.add_child(cap);
+            tile.style = 'spacing: 5px; padding: 2px 0;';
+        }
         const statsIn = statsBox?.inL ?? null, statsOut = statsBox?.outL ?? null;
         let name = null, sub = null, track = null, knob = null;
         const W = 38, H = 22, K = 18;
@@ -2457,7 +2510,7 @@ export default class AnchorWidgets extends Extension {
         const lm = Main.layoutManager;
         if (!lm.monitors.length || !this._panels)
             return;
-        for (const p of this._panels) {
+        for (const p of this._panels.filter(x => !x.dead)) {
             if (p.drag)
                 continue;
             const saved = this._savedPlace(p);

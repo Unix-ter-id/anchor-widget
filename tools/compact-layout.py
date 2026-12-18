@@ -21,7 +21,14 @@ for pn in c.get('panels', []):
             disk = lst.pop(i)
             break
     if disk is None:
-        done.append('frame on (disks already moved)')
+        for col in [x for x in top if x.get('type') == 'column']:
+            if any(x.get('type') == 'battery' for x in col.get('items', [])):
+                for x in col['items']:
+                    # devices (headphones, mice...) get all the free height; the disks stay compact at the bottom
+                    want = x.get('type') == 'battery'
+                    if x.get('type') in ('battery', 'disk') and bool(x.get('expand')) != want:
+                        x['expand'] = want
+                        done.append('disks compact at the bottom, devices get the space')
         continue
     disk['card'] = True
     disk['direction'] = 'column'
