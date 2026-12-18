@@ -29,6 +29,17 @@ for pn in c.get('panels', []):
     bat['expand'] = True
     top[top.index(bat)] = {'type': 'column', 'fill': False, 'spacing': pn.get('gap', 12), 'items': [bat, disk]}
     done.append('frame on, disks moved under the batteries')
+# the switch card belongs under the calendar, never in the narrow side column
+for pn in c.get('panels', []):
+    cols = [it for it in pn.get('items', []) if it.get('type') == 'column']
+    side = next((col for col in cols if any(x.get('type') == 'battery' for x in col.get('items', []))), None)
+    main = next((col for col in cols if any(x.get('type') in ('calendar', 'clock') for x in col.get('items', []))), None)
+    if side is not None and main is not None:
+        moved = [x for x in side['items'] if x.get('type') == 'controls']
+        if moved:
+            side['items'] = [x for x in side['items'] if x.get('type') != 'controls']
+            main['items'].extend(moved)
+            done.append('switches moved under the calendar')
 for it, lst, i in list(walk([x for pn in c.get('panels', []) for x in pn.get('items', [])], None)):
     if it.get('type') == 'controls':
         it['compact'] = True

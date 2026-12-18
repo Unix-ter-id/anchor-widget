@@ -1621,17 +1621,36 @@ export default class AnchorWidgets extends Extension {
         const arg = new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', [st.serial, 1,
             logicals.map(l => [Math.round(l.x), Math.round(l.y), l.scale, l.transform ?? 0, !!l.primary,
                 l.mons.map(([conn, mode]) => [conn, mode, {}])]), {}]);
-        this._monCall('ApplyMonitorsConfig', arg, res => {
-            if (res === null)
-                Main.notify('Monitor', 'GNOME did not accept the screen change. Details: journalctl --user -b | grep anchor-widgets');
-            cb();
+        this._monCall('ApplyMonitorsConfig', arg, res => cb(res !== null));
+    }
+
+    // Turns the external screen on/off and checks that it really happened; retries twice
+    // (GNOME refuses a change made with a stale state, e.g. while a monitor is waking up).
+    _monSet(wantOn, cb, attempt = 0) {
+        const gen = this._gen;
+        this._monState(st => {
+            if (!st?.int || !st.ext || st.on === wantOn)
+                return cb();
+            this._monToggle(ok => {
+                this._once(1200, () => this._monState(after => {
+                    if (after && after.on === wantOn)
+                        return cb();
+                    if (attempt < 2 && gen === this._gen) {
+                        console.log(`[anchor-widgets] monitor: retry ${attempt + 1}`);
+                        return this._monSet(wantOn, cb, attempt + 1);
+                    }
+                    if (!ok || after?.on !== wantOn)
+                        Main.notify('Monitor', 'The screen did not switch. Details: journalctl --user -b | grep anchor-widgets');
+                    cb();
+                }));
+            }, true);
         });
     }
 
-    _monToggle(cb) {
+    _monToggle(cb, quiet = false) {
         this._monState(st => {
             if (!st?.int || !st.ext)
-                return cb();
+                return cb(true);
             const file = Gio.File.new_for_path(`${GLib.get_user_cache_dir()}/anchor-widgets/monitors.json`);
             const key = st.mons.map(m => m.conn).sort().join('+');
             const curOf = conn => st.mons.find(m => m.conn === conn)?.cur?.[0];
@@ -1667,8 +1686,22 @@ export default class AnchorWidgets extends Extension {
                 // nothing saved
             }
             const modeOk = (conn, id) => st.mons.find(m => m.conn === conn)?.modes.some(md => md[0] === id);
+            // external screens: their own resolution at the wanted refresh rate (default 120 Hz),
+            // not the "preferred" mode, which is often only 60 Hz
+            const hz = Number(this._monHz ?? 120);
+            const best = m => {
+                const same = m.modes.filter(md => md[1] === m.pref[1] && md[2] === m.pref[2]);
+                const fit = same.filter(md => md[3] <= hz + 1).sort((a, b) => b[3] - a[3]);
+                return (fit[0] ?? same.sort((a, b) => a[3] - b[3])[0] ?? m.pref)[0];
+            };
             if (saved?.length && saved.every(l => l.mons.length && l.mons.every(([c, id]) => modeOk(c, id))) &&
                 saved.some(l => l.mons.some(([c]) => c !== st.int.conn))) {
+                for (const l of saved) {
+                    l.mons = l.mons.map(([conn, id]) => {
+                        const m = st.mons.find(x => x.conn === conn);
+                        return [conn, m && m !== st.int ? best(m) : id];
+                    });
+                }
                 this._monApply(st, saved, cb);
                 return;
             }
@@ -1678,7 +1711,7 @@ export default class AnchorWidgets extends Extension {
             let x = st.layout === 1 ? Math.round(im[1] / iScale) : im[1];
             const out = [{x: 0, y: 0, scale: iScale, transform: il?.[3] ?? 0, primary: false, mons: [[st.int.conn, im[0]]]}];
             st.mons.filter(m => m !== st.int).forEach((m, i) => {
-                out.push({x, y: 0, scale: m.prefScale, transform: 0, primary: i === 0, mons: [[m.conn, m.pref[0]]]});
+                out.push({x, y: 0, scale: m.prefScale, transform: 0, primary: i === 0, mons: [[m.conn, best(m)]]});
                 x += st.layout === 1 ? Math.round(m.pref[1] / m.prefScale) : m.pref[1];
             });
             this._monApply(st, out, cb);
@@ -1691,10 +1724,28 @@ export default class AnchorWidgets extends Extension {
     _controls(item, ctx, interval) {
         if (item.compact !== false) {
             // one centred row of round buttons (a tile with "stats" gets a small frame with numbers)
-            const row = new St.BoxLayout({x_expand: true, x_align: Clutter.ActorAlign.CENTER,
-                y_align: Clutter.ActorAlign.CENTER, y_expand: true, style: `spacing: ${item.spacing ?? 16}px;`});
-            for (const c of (item.items ?? []).filter(x => x && typeof x === 'object'))
-                row.add_child(this._controlTile(c, ctx, 0, interval, true));
+            const row = new St.BoxLayout({x_expand: true, y_align: Clutter.ActorAlign.CENTER, y_expand: true});
+            const icons = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, style: `spacing: ${item.spacing ?? 14}px;`});
+            row.add_child(icons);
+            let stats = null;
+            for (const c of (item.items ?? []).filter(x => x && typeof x === 'object')) {
+                let sb = null;
+                if (c.stats === 'smb' && !stats) {
+                    // a small frame with only the numbers, pushed to the right edge
+                    const box = new St.BoxLayout({x_expand: true, x_align: Clutter.ActorAlign.END,
+                        y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 2px; padding: 6px 12px; border-radius: 14px;' +
+                            ' background-color: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.14);'});
+                    this._vertical(box);
+                    const inL = this._label(ctx, {}, {size: 12, weight: '600', expand: false});
+                    const outL = this._label(ctx, {}, {size: 12, weight: '600', expand: false});
+                    box.add_child(inL);
+                    box.add_child(outL);
+                    stats = sb = {box, inL, outL};
+                }
+                icons.add_child(this._controlTile(c, ctx, 0, interval, true, sb));
+            }
+            if (stats)
+                row.add_child(stats.box);
             return row;
         }
         const cols = Math.max(1, item.columns ?? 3);
@@ -1724,17 +1775,13 @@ export default class AnchorWidgets extends Extension {
         return box;
     }
 
-    _controlTile(c, ctx, tileW, interval, compact = false) {
+    _controlTile(c, ctx, tileW, interval, compact = false, statsBox = null) {
         // compact: just the round icon; it is the button and glows green when on
         const D = compact ? 46 : 44;
         const tile = new St.BoxLayout({style: compact ? 'padding: 2px 0;' : 'spacing: 5px; padding: 2px 0;'});
         if (tileW)
             tile.width = tileW;
-        if (!(compact && c.stats))
-            this._vertical(tile);
-        else // mini frame: the button and, next to it, the traffic numbers
-            tile.style = 'spacing: 9px; padding: 4px 14px 4px 4px; border-radius: 28px; y-align: center;' +
-                ' background-color: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.14);';
+        this._vertical(tile);
         const disc = new St.Bin({
             width: D, height: D, x_align: Clutter.ActorAlign.CENTER,
             style: `border-radius: ${D / 2}px;`,
@@ -1742,16 +1789,7 @@ export default class AnchorWidgets extends Extension {
         const icon = new St.Icon({icon_size: compact ? 22 : 22, style: 'color: #ffffff;'});
         disc.set_child(icon);
         tile.add_child(disc);
-        let statsIn = null, statsOut = null;
-        if (compact && c.stats === 'smb') {
-            const col = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 2px;'});
-            this._vertical(col);
-            statsIn = this._label(ctx, {}, {size: 12, weight: '600', expand: false});
-            statsOut = this._label(ctx, {}, {size: 12, weight: '600', expand: false});
-            col.add_child(statsIn);
-            col.add_child(statsOut);
-            tile.add_child(col);
-        }
+        const statsIn = statsBox?.inL ?? null, statsOut = statsBox?.outL ?? null;
         let name = null, sub = null, track = null, knob = null;
         const W = 38, H = 22, K = 18;
         if (!compact) {
@@ -1792,6 +1830,8 @@ export default class AnchorWidgets extends Extension {
         };
         tile._awShow = show; // for tests
         const builtin = c.builtin === 'monitor';
+        if (builtin)
+            this._monHz = Number(c.refresh ?? 120);
         const read = () => {
             if (busy || polling || (!c.status && !builtin))
                 return;
@@ -1816,16 +1856,19 @@ export default class AnchorWidgets extends Extension {
             if (busy || (!c.command && !builtin))
                 return;
             busy = true;
-            show(!on, '\u2026');   // instant feedback
             const done = () => {
                 busy = false;
                 if (ctx.gen === this._gen)
                     read();
             };
-            if (builtin)
-                this._monToggle(done);
-            else
-                runAsync(['bash', '-c', c.command], done);
+            if (builtin) {
+                // a screen change is only shown once GNOME has really done it
+                show(on, '\u2026');
+                this._monSet(!on, done);
+                return;
+            }
+            show(!on, '\u2026');   // instant feedback
+            runAsync(['bash', '-c', c.command], done);
         });
         this._onPoke(read);
         this._every(interval, read, ctx.gen);
