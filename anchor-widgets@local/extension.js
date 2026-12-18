@@ -64,7 +64,7 @@ function fmtUsedTotal(used, total) {
     const GB = '\u0413\u0411', TB = '\u0422\u0411';
     if (total >= 1e12) {
         const t = x => (x / 1e12).toFixed(x >= 1e13 ? 0 : 1).replace(/\.0$/, '');
-        return `${t(used)} / ${t(total)} ${TB}`;
+        return used < 1e12 ? `${Math.round(used / 1e9)} ${GB} / ${t(total)} ${TB}` : `${t(used)} / ${t(total)} ${TB}`;
     }
     return `${Math.round(used / 1e9)} / ${Math.round(total / 1e9)} ${GB}`;
 }
@@ -1419,14 +1419,17 @@ export default class AnchorWidgets extends Extension {
                 box.add_child(l);
                 return;
             }
-            for (const d of disks.slice(0, item.max ?? 4)) {
-                const pct = d.mounted && d.size ? Math.round(100 * d.used / d.size) : 0;
+            for (const [di, d] of disks.slice(0, item.max ?? 4).entries()) {
+                // "showSize": {"<disk name or 1, 2, ... from the left>": GB} shows that total instead of the real one (display only)
+                const want = Number(item.showSize?.[d.name] ?? item.showSize?.[String(di + 1)]);
+                const shown = want > 0 ? want * 1e9 : d.size;
+                const pct = d.mounted && shown ? Math.min(100, Math.round(100 * d.used / shown)) : 0;
                 const st = d.status ?? {};
                 const bad = st.warning || st.failing || (st.health !== undefined && st.health < 20) ||
                     (st.tempC !== undefined && st.tempC >= 70);
                 const rgb = bad || pct >= 90 ? [1.0, 0.27, 0.23] : pct >= 75 ? [1.0, 0.75, 0.3] : [1, 1, 1];
                 let icons = ['drive-harddisk-solidstate-symbolic', 'drive-harddisk-symbolic'];
-                let sub = d.mounted ? fmtUsedTotal(d.used, d.size) : names.unmounted ?? 'off';
+                let sub = d.mounted ? fmtUsedTotal(d.used, shown) : names.unmounted ?? 'off';
                 let inner = d.mounted ? `${pct}%` : null;
                 if (d.vault) {
                     icons = d.mounted ? ['changes-allow-symbolic'] : ['changes-prevent-symbolic'];
