@@ -14,7 +14,7 @@ UUID = 'ding@rastersoft.com'
 SRC = f'/usr/share/gnome-shell/extensions/{UUID}'
 DST = os.path.expanduser(f'~/.local/share/gnome-shell/extensions/{UUID}')
 MARK = '.anchor-widgets-patch'
-PATCH_VERSION = 1
+PATCH_VERSION = 2
 
 GRID_METHOD = r'''
     // anchor-widgets: grid cells covered by desktop widgets count as occupied.
@@ -32,6 +32,7 @@ GRID_METHOD = r'''
         }
         if (!Array.isArray(rects))
             return;
+        this._anchorWidgetsRects = rects;
         const ox = this._x + this._marginLeft;
         const oy = this._y + this._marginTop;
         const cw = this._elementWidth;
@@ -91,6 +92,7 @@ PATCHES = [
         ("                this._setGridUse(x, y, false);\n            }\n        }\n    }",
          "                this._setGridUse(x, y, false);\n            }\n        }\n        this._applyAnchorWidgetsReserved();\n    }"),
         ("\n    resizeGrid() {", GRID_METHOD),
+        ('            if (!this.gridGlobalRectangle.intersect(this._desktopManager.selectionRectangle)[0]) {\n                return;\n            }\n', '            if (!this.gridGlobalRectangle.intersect(this._desktopManager.selectionRectangle)[0]) {\n                return;\n            }\n            // anchor-widgets: the selection band never covers the desktop widgets\n            const awRects = this._anchorWidgetsRects ?? [];\n            if (awRects.length) {\n                cr.rectangle(-100000, -100000, 200000, 200000);\n                for (const r of awRects) {\n                    const [ax, ay] = this.coordinatesGlobalToLocal(r.x, r.y);\n                    const [bx, by] = this.coordinatesGlobalToLocal(r.x + r.width, r.y + r.height);\n                    cr.rectangle(ax, ay, bx - ax, by - ay);\n                }\n                cr.setFillRule(1); // EVEN_ODD: everything except the widgets\n                cr.clip();\n                cr.setFillRule(0);\n            }\n', 'optional'),
     ]),
     ('app/desktopManager.js', [
         ("        this._settingsId = Prefs.desktopSettings.connect('changed',", MANAGER_HOOK),
@@ -137,7 +139,9 @@ def main():
         path = os.path.join(work, rel)
         with open(path) as f:
             text = f.read()
-        for old, new in edits:
+        for old, new, *flags in edits:
+            if text.count(old) != 1 and 'optional' in flags:
+                continue  # a nice-to-have that this DING version does not fit
             if text.count(old) != 1:
                 shutil.rmtree(tmp)
                 # an old patched copy made for the previous DING would shadow the updated
