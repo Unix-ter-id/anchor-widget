@@ -985,6 +985,16 @@ export default class AnchorWidgets extends Extension {
 
             Main.layoutManager._backgroundGroup.add_child(outer);
             const panel = {actor: outer, cfg: pcfg, anchor, glasses: ctx.panelGlasses, index: pcfg.id ?? this._panels.length};
+            // watchdog: if anything outside us destroys a panel (the desktop-icons
+            // window going away with it inside, a shell hiccup), build everything again
+            outer.connect('destroy', () => {
+                panel.dead = true;
+                if (gen === this._gen)
+                    this._once(400, () => {
+                        if (gen === this._gen)
+                            this._load();
+                    });
+            });
             outer.connect('notify::width', () => this._queuePlace());
             outer.connect('notify::height', () => this._queuePlace());
             if (pcfg.draggable !== false && this._config.draggable !== false)
@@ -996,6 +1006,14 @@ export default class AnchorWidgets extends Extension {
         const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT_IDLE, 5, () => {
             if (gen !== this._gen)
                 return GLib.SOURCE_REMOVE;
+            // a panel that fell out of the stage (its parent went away) goes back to the wallpaper layer
+            const bg = Main.layoutManager._backgroundGroup;
+            for (const p of this._panels) {
+                if (!p.dead && !p.actor.get_stage()) {
+                    p.actor.get_parent()?.remove_child(p.actor);
+                    bg.add_child(p.actor);
+                }
+            }
             // only re-blur when something changed (a forced refresh here made the glass blink)
             this._queuePlace();
             return GLib.SOURCE_CONTINUE;
@@ -1505,6 +1523,108 @@ export default class AnchorWidgets extends Extension {
         return box;
     }
 
+    // ----- external monitor on/off (Mutter DisplayConfig, inside the shell: no extra process) -----
+    _monCall(method, params, cb) {
+        Gio.DBus.session.call('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+            'org.gnome.Mutter.DisplayConfig', method, params, null, Gio.DBusCallFlags.NONE, 5000, null, (c, res) => {
+                let v = null;
+                try {
+                    v = c.call_finish(res).recursiveUnpack();
+                } catch (e) {
+                    console.error(`[anchor-widgets] ${method}: ${e}`);
+                }
+                cb(v);
+            });
+    }
+
+    // -> {serial, mons: [{conn, builtin, area, modes, cur, pref, prefScale}], logical, layout, int, ext, on}
+    _monState(cb) {
+        this._monCall('GetCurrentState', null, v => {
+            if (!v)
+                return cb(null);
+            const [serial, monitors, logical, props] = v;
+            const mons = monitors.map(([spec, modes, p]) => {
+                const cur = modes.find(m => m[6]?.['is-current']);
+                const pref = modes.find(m => m[6]?.['is-preferred']) ?? modes[0];
+                const m = cur ?? pref;
+                return {conn: spec[0], builtin: !!p['is-builtin'], modes, cur, pref,
+                    prefScale: pref?.[4] ?? 1, area: m ? m[1] * m[2] : 0};
+            });
+            // the laptop screen: the built-in one, or (no flag, e.g. a VM) the smallest
+            let int = mons.find(m => m.builtin);
+            if (!int && mons.length)
+                int = [...mons].sort((a, b) => a.area - b.area)[0];
+            const ext = mons.filter(m => m !== int);
+            const used = new Set(logical.flatMap(l => l[5].map(sp => sp[0])));
+            cb({serial, mons, logical, layout: props?.['layout-mode'] ?? 2, int, ext: ext.length > 0,
+                on: ext.some(m => used.has(m.conn))});
+        });
+    }
+
+    _monApply(st, logicals, cb) {
+        const arg = new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', [st.serial, 1,
+            logicals.map(l => [Math.round(l.x), Math.round(l.y), l.scale, l.transform ?? 0, !!l.primary,
+                l.mons.map(([conn, mode]) => [conn, mode, {}])]), {}]);
+        this._monCall('ApplyMonitorsConfig', arg, () => cb());
+    }
+
+    _monToggle(cb) {
+        this._monState(st => {
+            if (!st?.int || !st.ext)
+                return cb();
+            const file = Gio.File.new_for_path(`${GLib.get_user_cache_dir()}/anchor-widgets/monitors.json`);
+            const key = st.mons.map(m => m.conn).sort().join('+');
+            const curOf = conn => st.mons.find(m => m.conn === conn)?.cur?.[0];
+            if (st.on) {
+                // remember this layout, then keep only the laptop screen
+                const saved = st.logical.map(l => ({x: l[0], y: l[1], scale: l[2], transform: l[3], primary: l[4],
+                    mons: l[5].map(sp => [sp[0], curOf(sp[0])]).filter(x => x[1])}));
+                let all = {};
+                try {
+                    all = JSON.parse(new TextDecoder().decode(file.load_contents(null)[1]));
+                } catch (e) {
+                    // first time
+                }
+                all[key] = saved;
+                try {
+                    file.get_parent().make_directory_with_parents(null);
+                } catch (e) {
+                    // exists
+                }
+                file.replace_contents(new TextEncoder().encode(JSON.stringify(all)), null, false,
+                    Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+                const il = st.logical.find(l => l[5].some(sp => sp[0] === st.int.conn));
+                const mode = st.int.cur?.[0] ?? st.int.pref?.[0];
+                this._monApply(st, [{x: 0, y: 0, scale: il?.[2] ?? st.int.prefScale, transform: il?.[3] ?? 0,
+                    primary: true, mons: [[st.int.conn, mode]]}], cb);
+                return;
+            }
+            // turn on: the remembered layout if it still fits, else external to the right of the laptop
+            let saved = null;
+            try {
+                saved = JSON.parse(new TextDecoder().decode(file.load_contents(null)[1]))[key];
+            } catch (e) {
+                // nothing saved
+            }
+            const modeOk = (conn, id) => st.mons.find(m => m.conn === conn)?.modes.some(md => md[0] === id);
+            if (saved?.length && saved.every(l => l.mons.length && l.mons.every(([c, id]) => modeOk(c, id))) &&
+                saved.some(l => l.mons.some(([c]) => c !== st.int.conn))) {
+                this._monApply(st, saved, cb);
+                return;
+            }
+            const il = st.logical.find(l => l[5].some(sp => sp[0] === st.int.conn));
+            const iScale = il?.[2] ?? st.int.prefScale;
+            const im = st.int.cur ?? st.int.pref;
+            let x = st.layout === 1 ? Math.round(im[1] / iScale) : im[1];
+            const out = [{x: 0, y: 0, scale: iScale, transform: il?.[3] ?? 0, primary: false, mons: [[st.int.conn, im[0]]]}];
+            st.mons.filter(m => m !== st.int).forEach((m, i) => {
+                out.push({x, y: 0, scale: m.prefScale, transform: 0, primary: i === 0, mons: [[m.conn, m.pref[0]]]});
+                x += st.layout === 1 ? Math.round(m.pref[1] / m.prefScale) : m.pref[1];
+            });
+            this._monApply(st, out, cb);
+        });
+    }
+
     // A row of switch tiles. Each control: {name, icon, status, command, on, off}.
     // "status" prints "on|open ..." or "off|locked ..."; words after the first are shown
     // under the name. A tap flips the tile at once, runs "command", then reads the real state.
@@ -1512,13 +1632,27 @@ export default class AnchorWidgets extends Extension {
         const cols = Math.max(1, item.columns ?? 3);
         const width = (item.width ?? 300) - 2 * (item.style?.padding ?? 16) - 4;
         const tileW = Math.floor(width / cols);
-        const box = new St.BoxLayout({x_expand: true, style: 'spacing: 0px;'});
+        const box = new St.BoxLayout({x_expand: true, style: 'spacing: 10px;'});
+        this._vertical(box);
         const list = (item.items ?? []).filter(c => c && typeof c === 'object');
-        for (const c of list)
-            box.add_child(this._controlTile(c, ctx, tileW, interval));
-        // keep the free slots as empty space for future buttons
-        for (let i = list.length; i < cols; i++)
-            box.add_child(new St.Widget({width: tileW}));
+        let row = null;
+        list.forEach((c, i) => {
+            if (i % cols === 0) {
+                row = new St.BoxLayout({x_expand: true});
+                box.add_child(row);
+            }
+            row.add_child(this._controlTile(c, ctx, tileW, interval));
+        });
+        // free slots in the last row stay as empty space for future buttons
+        for (let i = list.length; i % cols !== 0 || i === 0; i++) {
+            if (!row) {
+                row = new St.BoxLayout({x_expand: true});
+                box.add_child(row);
+            }
+            row.add_child(new St.Widget({width: tileW}));
+            if (i === 0 && cols === 1)
+                break;
+        }
         return box;
     }
 
@@ -1559,31 +1693,41 @@ export default class AnchorWidgets extends Extension {
             sub.text = text ?? (state ? c.on ?? 'on' : c.off ?? 'off');
         };
         tile._awShow = show; // for tests
+        const builtin = c.builtin === 'monitor';
         const read = () => {
-            if (busy || polling || !c.status)
+            if (busy || polling || (!c.status && !builtin))
                 return;
             polling = true;
-            runAsync(['bash', '-c', c.status], out => {
+            const apply = (state, extra) => {
                 polling = false;
                 if (ctx.gen !== this._gen || busy)
                     return;
-                const words = (out ?? '').trim().split(/\s+/);
-                const state = ['on', 'open', 'active'].includes(words[0]);
-                const extra = words.slice(1).join(' ');
                 show(state, extra || undefined, on !== null);
+            };
+            if (builtin) {
+                this._monState(st => apply(st?.on ?? false, st && !st.ext ? c.none ?? 'none' : undefined));
+                return;
+            }
+            runAsync(['bash', '-c', c.status], out => {
+                const words = (out ?? '').trim().split(/\s+/);
+                apply(['on', 'open', 'active'].includes(words[0]), words.slice(1).join(' '));
             });
         };
         show(false, '\u2026', false);
         this._setAction(tile, () => {
-            if (busy || !c.command)
+            if (busy || (!c.command && !builtin))
                 return;
             busy = true;
             show(!on, '\u2026');   // instant feedback
-            runAsync(['bash', '-c', c.command], () => {
+            const done = () => {
                 busy = false;
                 if (ctx.gen === this._gen)
                     read();
-            });
+            };
+            if (builtin)
+                this._monToggle(done);
+            else
+                runAsync(['bash', '-c', c.command], done);
         });
         this._onPoke(read);
         this._every(interval, read, ctx.gen);

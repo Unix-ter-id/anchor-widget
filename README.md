@@ -52,7 +52,7 @@ Item types:
 | `separator` | thin line | `color` |
 | `column` | items stacked vertically | `items`, `spacing` |
 | `disk` rings | every physical disk as a ring: percent inside, "used / total GB" under the name; health/temperature turn it red; tap opens the disk in Files. The vault has a switch under its ring, and tapping a locked vault runs its unlock command | `vault`, `names`, `ring` |
-| `controls` | a card of switch tiles (`columns` slots, free slots stay empty). Each tile: `name`, `icon`/`iconOn`/`iconOff`, `status` (a command printing `on ...`/`off ...`), `command` (run on tap), `on`/`off` texts. A tap flips the tile at once, then the real state is read back. Scripts can touch `$XDG_RUNTIME_DIR/anchor-widgets/poke` to make every tile and the disk card refresh immediately (for hotkeys) | `items`, `columns`, `interval` |
+| `controls` | a card of switch tiles (`columns` slots, free slots stay empty). Each tile: `name`, `icon`/`iconOn`/`iconOff`, `status` (a command printing `on ...`/`off ...`), `command` (run on tap), `on`/`off` texts. A tap flips the tile at once, then the real state is read back. A tile with `"builtin": "monitor"` switches the external monitor off and back on (the last layout is remembered); `none` is its text when nothing is plugged in. Scripts can touch `$XDG_RUNTIME_DIR/anchor-widgets/poke` to make every tile and the disk card refresh immediately (for hotkeys) | `items`, `columns`, `interval` |
 | `battery` | Apple-style rings for the laptop battery and Bluetooth devices (UPower); green + bolt while charging, red at 20% and below | `ring`, `thickness`, `max` |
 
 Any item can get `"card": true` (+ optional `width`, `style`) to become its own

@@ -140,15 +140,19 @@ def main():
         for old, new in edits:
             if text.count(old) != 1:
                 shutil.rmtree(tmp)
+                # an old patched copy made for the previous DING would shadow the updated
+                # system one and may break the desktop icons: drop it, use the system DING
+                remove()
                 print(f'DING patch: this DING version ({ver}) differs in {rel}; '
-                      'nothing changed, the system Desktop Icons stays as it is.')
+                      'the system Desktop Icons is used as it is.')
                 return 2
             text = text.replace(old, new)
         with open(path, 'w') as f:
             f.write(text)
     if 'GLib' not in open(os.path.join(work, 'visibleArea.js')).read().split('export class')[0]:
         shutil.rmtree(tmp)
-        print('DING patch: unexpected visibleArea.js imports; nothing changed.')
+        remove()
+        print('DING patch: unexpected visibleArea.js imports; the system Desktop Icons is used as it is.')
         return 2
     with open(os.path.join(work, MARK), 'w') as f:
         json.dump(want, f)
