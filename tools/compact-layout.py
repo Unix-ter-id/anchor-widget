@@ -32,5 +32,19 @@ for pn in c.get('panels', []):
 for it, lst, i in list(walk([x for pn in c.get('panels', []) for x in pn.get('items', [])], None)):
     if it.get('type') == 'controls':
         it['compact'] = True
+        # order: file server (with its traffic numbers), monitor, vault
+        def rank(t):
+            cmd = str(t.get('command', ''))
+            if 'nas-toggle' in cmd:
+                return 0
+            if t.get('builtin') == 'monitor':
+                return 1
+            if t.get('iconOn') == 'changes-allow-symbolic' or 'vault' in cmd:
+                return 2
+            return 3
+        for t in it.get('items', []):
+            if 'nas-toggle' in str(t.get('command', '')):
+                t['stats'] = 'smb'
+        it['items'] = sorted(it.get('items', []), key=rank)
 json.dump(c, open(p, 'w'), indent=2, ensure_ascii=False)
 print('widget layout:', ', '.join(done) or 'nothing to change')

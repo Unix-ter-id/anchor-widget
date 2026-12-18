@@ -47,6 +47,18 @@ function capitalize(t) {
     return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 }
 
+function fmtTraffic(b) {
+    if (b < 1024)
+        return `${b} B`;
+    const u = ['K', 'M', 'G', 'T'];
+    let i = -1;
+    do {
+        b /= 1024;
+        i++;
+    } while (b >= 1024 && i < u.length - 1);
+    return `${b < 10 ? b.toFixed(1) : Math.round(b)} ${u[i]}`;
+}
+
 function fmtRate(bytesPerSec) {
     if (bytesPerSec >= 1048576)
         return `${(bytesPerSec / 1048576).toFixed(1)} MB/s`;
@@ -1540,6 +1552,33 @@ export default class AnchorWidgets extends Extension {
         return box;
     }
 
+    // Adds up the bytes of every file-server (port 445) connection since the server was switched on.
+    _smbCount(out) {
+        const st = this._smbStats ??= {rx: 0, tx: 0, seen: {}};
+        const lines = out.split('\n');
+        const now = {};
+        let key = null;
+        for (const line of lines) {
+            if (!line.trim())
+                continue;
+            if (!/^\s/.test(line) && !/bytes_/.test(line)) {
+                const parts = line.trim().split(/\s+/);
+                key = parts.slice(-2).join(' ');
+                continue;
+            }
+            if (!key)
+                continue;
+            const sent = Number(/bytes_sent:(\d+)/.exec(line)?.[1] ?? /bytes_acked:(\d+)/.exec(line)?.[1] ?? 0);
+            const recv = Number(/bytes_received:(\d+)/.exec(line)?.[1] ?? 0);
+            now[key] = {tx: sent, rx: recv};
+            const prev = st.seen[key] ?? {tx: 0, rx: 0};
+            st.tx += Math.max(0, sent - prev.tx);
+            st.rx += Math.max(0, recv - prev.rx);
+            key = null;
+        }
+        st.seen = now;
+    }
+
     // ----- external monitor on/off (Mutter DisplayConfig, inside the shell: no extra process) -----
     _monCall(method, params, cb) {
         Gio.DBus.session.call('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
@@ -1582,7 +1621,11 @@ export default class AnchorWidgets extends Extension {
         const arg = new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', [st.serial, 1,
             logicals.map(l => [Math.round(l.x), Math.round(l.y), l.scale, l.transform ?? 0, !!l.primary,
                 l.mons.map(([conn, mode]) => [conn, mode, {}])]), {}]);
-        this._monCall('ApplyMonitorsConfig', arg, () => cb());
+        this._monCall('ApplyMonitorsConfig', arg, res => {
+            if (res === null)
+                Main.notify('Monitor', 'GNOME did not accept the screen change. Details: journalctl --user -b | grep anchor-widgets');
+            cb();
+        });
     }
 
     _monToggle(cb) {
@@ -1646,6 +1689,14 @@ export default class AnchorWidgets extends Extension {
     // "status" prints "on|open ..." or "off|locked ..."; words after the first are shown
     // under the name. A tap flips the tile at once, runs "command", then reads the real state.
     _controls(item, ctx, interval) {
+        if (item.compact !== false) {
+            // one centred row of round buttons (a tile with "stats" gets a small frame with numbers)
+            const row = new St.BoxLayout({x_expand: true, x_align: Clutter.ActorAlign.CENTER,
+                y_align: Clutter.ActorAlign.CENTER, y_expand: true, style: `spacing: ${item.spacing ?? 16}px;`});
+            for (const c of (item.items ?? []).filter(x => x && typeof x === 'object'))
+                row.add_child(this._controlTile(c, ctx, 0, interval, true));
+            return row;
+        }
         const cols = Math.max(1, item.columns ?? 3);
         const width = (item.width ?? 300) - 2 * (item.style?.padding ?? 16) - 4;
         const tileW = Math.floor(width / cols);
@@ -1676,8 +1727,14 @@ export default class AnchorWidgets extends Extension {
     _controlTile(c, ctx, tileW, interval, compact = false) {
         // compact: just the round icon; it is the button and glows green when on
         const D = compact ? 46 : 44;
-        const tile = new St.BoxLayout({width: tileW, style: compact ? 'padding: 2px 0;' : 'spacing: 5px; padding: 2px 0;'});
-        this._vertical(tile);
+        const tile = new St.BoxLayout({style: compact ? 'padding: 2px 0;' : 'spacing: 5px; padding: 2px 0;'});
+        if (tileW)
+            tile.width = tileW;
+        if (!(compact && c.stats))
+            this._vertical(tile);
+        else // mini frame: the button and, next to it, the traffic numbers
+            tile.style = 'spacing: 9px; padding: 4px 14px 4px 4px; border-radius: 28px; y-align: center;' +
+                ' background-color: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.14);';
         const disc = new St.Bin({
             width: D, height: D, x_align: Clutter.ActorAlign.CENTER,
             style: `border-radius: ${D / 2}px;`,
@@ -1685,6 +1742,16 @@ export default class AnchorWidgets extends Extension {
         const icon = new St.Icon({icon_size: compact ? 22 : 22, style: 'color: #ffffff;'});
         disc.set_child(icon);
         tile.add_child(disc);
+        let statsIn = null, statsOut = null;
+        if (compact && c.stats === 'smb') {
+            const col = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 2px;'});
+            this._vertical(col);
+            statsIn = this._label(ctx, {}, {size: 12, weight: '600', expand: false});
+            statsOut = this._label(ctx, {}, {size: 12, weight: '600', expand: false});
+            col.add_child(statsIn);
+            col.add_child(statsOut);
+            tile.add_child(col);
+        }
         let name = null, sub = null, track = null, knob = null;
         const W = 38, H = 22, K = 18;
         if (!compact) {
@@ -1762,6 +1829,34 @@ export default class AnchorWidgets extends Extension {
         });
         this._onPoke(read);
         this._every(interval, read, ctx.gen);
+        if (statsIn) {
+            const paint = () => {
+                const t = this._smbStats ?? {rx: 0, tx: 0};
+                statsIn.text = `\u2193 ${fmtTraffic(t.rx)}`;
+                statsOut.text = `\u2191 ${fmtTraffic(t.tx)}`;
+                const dim = on ? 1 : 0.45;
+                statsIn.opacity = statsOut.opacity = Math.round(255 * dim);
+            };
+            paint();
+            let busyStats = false;
+            this._every(2, () => {
+                if (busyStats)
+                    return;
+                if (!on) {
+                    this._smbStats = null; // next start counts from zero
+                    paint();
+                    return;
+                }
+                busyStats = true;
+                runAsync(['ss', '-tinH', 'state', 'established', '( sport = :445 )'], out => {
+                    busyStats = false;
+                    if (ctx.gen !== this._gen)
+                        return;
+                    this._smbCount(out ?? '');
+                    paint();
+                });
+            }, ctx.gen);
+        }
         return tile;
     }
 
