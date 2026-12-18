@@ -694,6 +694,9 @@ export default class AnchorWidgets extends Extension {
         this._positions = this._readPositions();
         this._enableAltF4();
         this._enableSwipe();
+        // the app grid / overview zooms and dims the wallpaper: once it closes, the glass
+        // is drawn again from the real wallpaper (otherwise it can keep a stale, shifted frame)
+        this._ovIds = ['hidden', 'shown'].map(sig => Main.overview.connect(sig, () => this._refreshGlass()));
         this._ensureConfig();
         this._load();
 
@@ -720,6 +723,10 @@ export default class AnchorWidgets extends Extension {
 
     disable() {
         this._restoreShadow();
+        this._dropSharedBlur();
+        for (const id of this._ovIds ?? [])
+            Main.overview.disconnect(id);
+        this._ovIds = null;
         if (this._monitorsId)
             Main.layoutManager.disconnect(this._monitorsId);
         if (this._workareasId)
@@ -1034,6 +1041,9 @@ export default class AnchorWidgets extends Extension {
             p.actor.destroy();
         }
         this._panels = [];
+        this._syncRetry = false;
+        this._syncRetries = 0;
+        this._dropSharedBlur(); // blur settings may have changed; made again on the next sync
     }
 
     _once(ms, fn) {
@@ -1167,15 +1177,10 @@ export default class AnchorWidgets extends Extension {
         if (glass && s.blur !== false) {
             try {
                 const blurBox = new ZeroSizeWidget({clip_to_allocation: true, x_expand: true, y_expand: true});
+                // shows its piece of the monitor's one shared blurred wallpaper (see _sharedBlur)
                 const clone = new Clutter.Clone();
-                const blur = new Shell.BlurEffect({mode: Shell.BlurMode.ACTOR});
-                if ('radius' in blur)
-                    blur.radius = Number(s.blurRadius ?? 36);
-                else
-                    blur.sigma = Number(s.blurRadius ?? 36) / 2;
-                blur.brightness = Number(s.blurBrightness ?? 0.85);
-                clone.add_effect(blur);
-                clone.connect('notify::mapped', () => blur.queue_repaint());
+                this._blurCfg = {radius: Number(s.blurRadius ?? 36), brightness: Number(s.blurBrightness ?? 0.85)};
+                const blur = null;
                 blurBox.add_child(clone);
                 let corner = null;
                 if (SNIPPET_HOOK !== undefined) {
@@ -2367,6 +2372,8 @@ export default class AnchorWidgets extends Extension {
 
     _dragTo(p, x, y) {
         const d = p.drag;
+        if (!d)
+            return;
         const [dx, dy] = [x - d.sx, y - d.sy];
         if (!d.moved && Math.hypot(dx, dy) < 6)
             return;
@@ -2380,6 +2387,9 @@ export default class AnchorWidgets extends Extension {
     }
 
     _dragEnd(p) {
+        // the glass follows the final position as soon as the layout has it
+        for (const ms of [30, 200, 600])
+            this._once(ms, () => this._syncClones());
         const d = p.drag;
         p.drag = null;
         d.grab?.dismiss();
@@ -2645,34 +2655,114 @@ export default class AnchorWidgets extends Extension {
     }
 
     // Keeps each glass card's blurred wallpaper copy aligned with the real one.
+    // One blurred copy of the wallpaper per monitor, blurred once (again only when the
+    // wallpaper itself changes). Every glass card is a plain clone of it, so moving or
+    // redrawing a card costs nothing and all cards always show the same fresh picture.
+    _sharedBlur(mi, src, m) {
+        this._blurred ??= new Map();
+        let e = this._blurred.get(mi);
+        if (e && (e.src !== src || !e.actor.get_stage())) {
+            e.actor.destroy();
+            e = null;
+        }
+        if (!e) {
+            const actor = new Clutter.Clone({source: src, opacity: 0, reactive: false});
+            const blur = new Shell.BlurEffect({mode: Shell.BlurMode.ACTOR});
+            const cfg = this._blurCfg ?? {radius: 36, brightness: 0.85};
+            if ('radius' in blur)
+                blur.radius = cfg.radius;
+            else
+                blur.sigma = cfg.radius / 2;
+            blur.brightness = cfg.brightness;
+            actor.add_effect(blur);
+            // in the wallpaper layer but invisible itself (opacity 0): only its clones show it
+            Main.layoutManager._backgroundGroup.add_child(actor);
+            e = {actor, blur, src};
+            this._blurred.set(mi, e);
+        }
+        if (m && (e.actor.width !== m.width || e.actor.height !== m.height))
+            e.actor.set_size(m.width, m.height);
+        return e;
+    }
+
+    _dropSharedBlur() {
+        for (const e of this._blurred?.values() ?? []) {
+            try {
+                e.actor.destroy();
+            } catch (err) {
+                // already gone
+            }
+        }
+        this._blurred = null;
+    }
+
+    _refreshGlass() {
+        const gen = this._gen;
+        for (const ms of [0, 250, 700, 1500]) {
+            this._once(ms, () => {
+                if (gen !== this._gen || Main.overview.visible)
+                    return;
+                this._syncClones(true);
+                for (const p of this._panels ?? []) {
+                    for (const g of p.glasses ?? []) {
+                        g.corner?.setSize(g.actor.width, g.actor.height);
+                        g.corner?.queue_repaint();
+                    }
+                }
+                for (const e of this._blurred?.values() ?? [])
+                    e.blur.queue_repaint();
+            });
+        }
+    }
+
     _syncClones(refresh = false) {
         const lm = Main.layoutManager;
+        let retry = false;
         for (const p of this._panels ?? []) {
             const mi = p.monitor ?? lm.primaryIndex;
             const m = lm.monitors[mi];
-            const src = lm._bgManagers?.[mi]?.backgroundActor ?? null;
+            const bg = lm._bgManagers?.[mi]?.backgroundActor ?? null;
+            const shared = bg ? this._sharedBlur(mi, bg, m) : null;
+            if (shared && refresh)
+                shared.blur.queue_repaint();
+            const src = shared?.actor ?? null;
             for (const g of p.glasses ?? []) {
-                let changed = refresh;
-                if (g.clone.source !== src) {
+                if (g.clone.source !== src)
                     g.clone.source = src;
-                    changed = true;
-                }
                 if (m) {
-                    const [ax, ay] = this._absPosition(g.actor);
+                    // while dragging, use where the panel is going now (the drawn position lags a frame)
+                    // (and a card that is being re-laid out reports 0,0: keep its last known offset)
+                    let ax, ay;
+                    if (p.drag?.moved && g.off) {
+                        [ax, ay] = [p.drag.x + g.off[0], p.drag.y + g.off[1]];
+                    } else if (g.off && !(g.actor.has_allocation() && p.actor.has_allocation())) {
+                        const [px, py] = this._absPosition(p.actor);
+                        [ax, ay] = [px + g.off[0], py + g.off[1]];
+                        retry = true;
+                    } else {
+                        [ax, ay] = this._absPosition(g.actor);
+                        const [px, py] = this._absPosition(p.actor);
+                        g.off = [ax - px, ay - py];
+                    }
                     const [cx, cy] = [Math.round(m.x - ax), Math.round(m.y - ay)];
-                    if (g.clone.width !== m.width || g.clone.height !== m.height) {
+                    if (g.clone.width !== m.width || g.clone.height !== m.height)
                         g.clone.set_size(m.width, m.height);
-                        changed = true;
-                    }
-                    if (g.clone.x !== cx || g.clone.y !== cy) {
+                    // moving only shifts the already blurred picture: no new blur pass
+                    // (re-blurring a whole monitor per card on every mouse move made dragging lag)
+                    if (g.clone.x !== cx || g.clone.y !== cy)
                         g.clone.set_position(cx, cy);
-                        changed = true;
-                    }
                 }
                 g.corner?.setSize(g.actor.width, g.actor.height);
-                if (changed)
-                    g.blur.queue_repaint();
             }
+        }
+        // a card was mid-layout: look once more shortly (one pending retry at most)
+        this._syncRetries = retry ? (this._syncRetries ?? 0) + 1 : 0;
+        if (retry && !this._syncRetry && this._syncRetries < 25) {
+            this._syncRetry = true;
+            this._once(80, () => {
+                this._syncRetry = false;
+                this._syncClones();
+            });
         }
     }
 }
