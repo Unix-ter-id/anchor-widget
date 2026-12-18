@@ -1,2 +1,12 @@
 .aw-panel { spacing: 4px; }
 .aw-label { font-feature-settings: "tnum"; }
+/* top bar pills: no theme highlight block behind them */
+#panel .panel-button.anchor-widgets-pill,
+#panel .panel-button.anchor-widgets-pill:hover,
+#panel .panel-button.anchor-widgets-pill:active,
+#panel .panel-button.anchor-widgets-pill:checked,
+#panel .panel-button.anchor-widgets-pill:focus {
+    background-color: transparent;
+    box-shadow: none;
+    border-color: transparent;
+}

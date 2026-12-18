@@ -47,6 +47,23 @@ function capitalize(t) {
     return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 }
 
+// "rgba(255, 255, 255, 0.10)" / "#rrggbb" -> [r, g, b, a] in 0..1
+function parseColor(c, fallback = [1, 1, 1, 0]) {
+    if (typeof c !== 'string')
+        return fallback;
+    let m = /rgba?\(([^)]+)\)/.exec(c);
+    if (m) {
+        const v = m[1].split(',').map(x => parseFloat(x));
+        return [v[0] / 255, v[1] / 255, v[2] / 255, v.length > 3 ? v[3] : 1];
+    }
+    m = /^#([0-9a-f]{6})$/i.exec(c.trim());
+    if (m) {
+        const n = parseInt(m[1], 16);
+        return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255, 1];
+    }
+    return fallback;
+}
+
 // names under the round buttons unless a control says "label": false
 function showName(c) {
     return c.label !== false;
@@ -120,6 +137,8 @@ uniform float width;
 uniform float height;
 uniform float edge;
 uniform float strength;
+uniform vec4 tintTop;
+uniform vec4 tintBottom;
 `;
 const CORNER_CODE = `
 vec2 size = vec2(width, height);
@@ -137,6 +156,8 @@ vec2 n = normalize(p - size * 0.5 + vec2(0.0001));
 float light = 0.75 + 0.25 * max(dot(n, normalize(vec2(-0.6, -0.8))), 0.0);
 float rim = 1.0 - smoothstep(0.0, 1.4, dEdge);
 col.rgb += (rim * light * 0.30 + t * t * 0.04) * col.a;
+vec4 tint = mix(tintTop, tintBottom, clamp(p.y / size.y, 0.0, 1.0));
+col.rgb = mix(col.rgb, tint.rgb, tint.a);
 cogl_color_out = col * mask;
 `;
 
@@ -152,6 +173,14 @@ class AnchorWidgetsCornerEffect extends Shell.GLSLEffect {
         this._sLoc = this.get_uniform_location('strength');
         this._wLoc = this.get_uniform_location('width');
         this._hLoc = this.get_uniform_location('height');
+        this._tLoc = this.get_uniform_location('tintTop');
+        this._bLoc = this.get_uniform_location('tintBottom');
+        this._tint = [[1, 1, 1, 0], [1, 1, 1, 0]];
+    }
+
+    // the card colour, drawn by the shader so it follows the same rounded shape
+    setTint(top, bottom) {
+        this._tint = [top, bottom];
     }
 
     vfunc_build_pipeline() {
@@ -164,6 +193,8 @@ class AnchorWidgetsCornerEffect extends Shell.GLSLEffect {
         this.set_uniform_float(this._sLoc, 1, [5]); // gentle lens: strong values streak the edges
         this.set_uniform_float(this._wLoc, 1, [w]);
         this.set_uniform_float(this._hLoc, 1, [h]);
+        this.set_uniform_float(this._tLoc, 4, this._tint[0]);
+        this.set_uniform_float(this._bLoc, 4, this._tint[1]);
         this.queue_repaint();
     }
 });
@@ -511,6 +542,14 @@ class TopBarMonitor {
                     'background-color: rgba(255, 255, 255, 0.09); border: 1px solid rgba(255, 255, 255, 0.14);',
             });
             btn._awKey = key;
+            // no big theme highlight behind the pill (it could stay stuck on several pills);
+            // the pill itself brightens a little while the pointer is on it or its menu is open
+            btn.add_style_class_name('anchor-widgets-pill');
+            const pillStyle = lit => 'spacing: 5px; padding: 1px 8px; border-radius: 9px; ' +
+                `background-color: rgba(255, 255, 255, ${lit ? 0.20 : 0.09}); border: 1px solid rgba(255, 255, 255, ${lit ? 0.26 : 0.14});`;
+            const sync = () => box.set_style(pillStyle(btn.hover || btn.menu?.isOpen));
+            btn.connect('notify::hover', sync);
+            btn.menu?.connect?.('open-state-changed', sync);
             box.add_child(new St.Label({
                 text: tag, y_align: Clutter.ActorAlign.CENTER,
                 style: 'font-weight: bold; font-size: 0.8em; opacity: 0.75;',
@@ -680,6 +719,7 @@ export default class AnchorWidgets extends Extension {
     }
 
     disable() {
+        this._restoreShadow();
         if (this._monitorsId)
             Main.layoutManager.disconnect(this._monitorsId);
         if (this._workareasId)
@@ -917,6 +957,37 @@ export default class AnchorWidgets extends Extension {
         }
     }
 
+    // Text shadows in the top bar are switched off: some GNOME versions paint them as
+    // solid light boxes behind changing numbers and the clock. Put back on disable.
+    _noShadow() {
+        this._shadowed ??= new Map();
+        const walk = a => {
+            if (a instanceof St.Label && !this._shadowed.has(a)) {
+                this._shadowed.set(a, a.get_style());
+                a.set_style(`${a.get_style() ?? ''} text-shadow: none;`);
+                a.connect('destroy', () => this._shadowed?.delete(a));
+            }
+            for (const c of a.get_children())
+                walk(c);
+        };
+        try {
+            walk(Main.panel);
+        } catch (e) {
+            console.error(`[anchor-widgets] noShadow: ${e}`);
+        }
+    }
+
+    _restoreShadow() {
+        for (const [a, style] of this._shadowed ?? []) {
+            try {
+                a.set_style(style);
+            } catch (e) {
+                // gone
+            }
+        }
+        this._shadowed = null;
+    }
+
     // Scripts (vault, file server) touch $XDG_RUNTIME_DIR/anchor-widgets/poke after
     // they change something, so a hotkey shows up in the widget at once, not at the next poll.
     _onPoke(fn) {
@@ -1065,6 +1136,7 @@ export default class AnchorWidgets extends Extension {
             if (gen !== this._gen)
                 return GLib.SOURCE_REMOVE;
             this._noSelect();
+            this._noShadow();
             // a panel that fell out of the stage (its parent went away) goes back to the wallpaper layer
             const bg = Main.layoutManager._backgroundGroup;
             for (const p of this._panels.filter(x => !x.dead)) {
@@ -1123,7 +1195,15 @@ export default class AnchorWidgets extends Extension {
 
         const content = new St.BoxLayout({x_expand: true, y_expand: true});
         this._vertical(content);
-        content.set_style(this._cardStyle({...s, ...cardStyle}, glass, radius, width));
+        const cs = {...s, ...cardStyle};
+        if (g.corner) {
+            const light = cs.tint === 'light';
+            g.corner.setTint(
+                parseColor(cs.tintTop ?? (light ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.10)')),
+                parseColor(cs.tintBottom ?? (light ? 'rgba(255, 255, 255, 0.10)' : 'rgba(10, 10, 20, 0.10)')));
+            cs._shaderTint = true;
+        }
+        content.set_style(this._cardStyle(cs, glass, radius, width));
         root.add_child(content);
         g.content = content;
         if (g.clone)
@@ -1154,6 +1234,8 @@ export default class AnchorWidgets extends Extension {
             });
         }
         const light = s.tint === 'light';
+        if (s._shaderTint) // colour and shape come from the shader; CSS only lays out
+            return css({...base, 'border': s.border});
         return css({
             ...base,
             'background-gradient-direction': 'vertical',
@@ -1191,6 +1273,10 @@ export default class AnchorWidgets extends Extension {
 
     _makeItem(item, ctx) {
         const actor = this._makeItemInner(item, ctx);
+        if (item?.type === 'disk' && !item.expand) {
+            actor.y_expand = false; // stays compact; set explicitly so it does not inherit "expand" from inside
+            actor.y_align = Clutter.ActorAlign.END;
+        }
         if (item?.expand) {
             actor.y_expand = true; // take the free height in a column
             if (item.center)
