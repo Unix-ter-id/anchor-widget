@@ -969,9 +969,17 @@ export default class AnchorWidgets extends Extension {
             const framed = pcfg.frame !== false;
             let outer, content;
             if (framed) {
-                const g = this._glassCard(ctx, s, pcfg.width);
+                // one big glass frame around everything; "frameStyle" tunes it
+                const fs = pcfg.frameStyle ?? {};
+                const g = this._glassCard(ctx, s, pcfg.width, {padding: 14, spacing: pcfg.gap ?? 12, ...fs});
                 outer = g.actor;
                 content = g.content;
+                if (pcfg.direction === 'row') {
+                    if ('orientation' in content)
+                        content.orientation = Clutter.Orientation.HORIZONTAL;
+                    else
+                        content.vertical = false;
+                }
             } else {
                 content = new St.BoxLayout({style: css({spacing: `${pcfg.gap ?? 12}px`})});
                 if (pcfg.direction !== 'row')
@@ -1132,6 +1140,8 @@ export default class AnchorWidgets extends Extension {
 
     _makeItem(item, ctx) {
         const actor = this._makeItemInner(item, ctx);
+        if (item?.expand)
+            actor.y_expand = true; // take the free height in a column
         const spec = this._actionFor(item);
         if (spec)
             this._setAction(actor, () => this._launch(spec));
@@ -1232,7 +1242,8 @@ export default class AnchorWidgets extends Extension {
             return row;
         }
         case 'column': {
-            const col = new St.BoxLayout({x_expand: true, style: `spacing: ${item.spacing ?? 10}px;`});
+            // "fill": false -> only as wide as its content (a side column)
+            const col = new St.BoxLayout({x_expand: item.fill !== false, style: `spacing: ${item.spacing ?? 10}px;`});
             this._vertical(col);
             for (const child of item.items ?? [])
                 col.add_child(this._makeItem(child, ctx));
@@ -1397,8 +1408,11 @@ export default class AnchorWidgets extends Extension {
 
     _disks(item, ctx, interval) {
         // a row of rings, like the battery ones: fill = used space
+        const vertical = item.direction === 'column';
         const box = new St.BoxLayout({x_expand: true, x_align: Clutter.ActorAlign.CENTER,
-            style: `spacing: ${item.spacing ?? 22}px;`});
+            style: `spacing: ${item.spacing ?? (vertical ? 14 : 22)}px;`});
+        if (vertical)
+            this._vertical(box);
         const names = item.names ?? {};
         const size = item.size ?? 13;
         const ring = Number(item.ring ?? 54);
@@ -1644,7 +1658,7 @@ export default class AnchorWidgets extends Extension {
                 row = new St.BoxLayout({x_expand: true});
                 box.add_child(row);
             }
-            row.add_child(this._controlTile(c, ctx, tileW, interval));
+            row.add_child(this._controlTile(c, ctx, tileW, interval, item.compact !== false));
         });
         // free slots in the last row stay as empty space for future buttons
         for (let i = list.length; i % cols !== 0 || i === 0; i++) {
@@ -1659,41 +1673,55 @@ export default class AnchorWidgets extends Extension {
         return box;
     }
 
-    _controlTile(c, ctx, tileW, interval) {
-        const tile = new St.BoxLayout({width: tileW, style: 'spacing: 5px; padding: 2px 0;'});
+    _controlTile(c, ctx, tileW, interval, compact = false) {
+        // compact: just the round icon; it is the button and glows green when on
+        const D = compact ? 46 : 44;
+        const tile = new St.BoxLayout({width: tileW, style: compact ? 'padding: 2px 0;' : 'spacing: 5px; padding: 2px 0;'});
         this._vertical(tile);
         const disc = new St.Bin({
-            width: 44, height: 44, x_align: Clutter.ActorAlign.CENTER,
-            style: 'border-radius: 22px;',
+            width: D, height: D, x_align: Clutter.ActorAlign.CENTER,
+            style: `border-radius: ${D / 2}px;`,
         });
-        const icon = new St.Icon({icon_size: 22, style: 'color: #ffffff;'});
+        const icon = new St.Icon({icon_size: compact ? 22 : 22, style: 'color: #ffffff;'});
         disc.set_child(icon);
-        const name = this._label(ctx, {}, {size: 13, weight: '700', align: Clutter.ActorAlign.CENTER, expand: false});
-        name.text = c.name ?? '';
-        const sub = this._label(ctx, {}, {size: 11, opacity: 0.7, align: Clutter.ActorAlign.CENTER, expand: false});
-        sub.clutter_text.ellipsize = 3; // END
-        sub.style = `${sub.style ?? ''} max-width: ${tileW - 4}px;`;
+        tile.add_child(disc);
+        let name = null, sub = null, track = null, knob = null;
         const W = 38, H = 22, K = 18;
-        const track = new St.Widget({width: W, height: H, x_align: Clutter.ActorAlign.CENTER, style: `border-radius: ${H / 2}px;`});
-        const knob = new St.Widget({width: K, height: K, y: (H - K) / 2, x: 2,
-            style: `border-radius: ${K / 2}px; background-color: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);`});
-        track.add_child(knob);
-        for (const a of [disc, name, sub, track])
-            tile.add_child(a);
+        if (!compact) {
+            name = this._label(ctx, {}, {size: 13, weight: '700', align: Clutter.ActorAlign.CENTER, expand: false});
+            name.text = c.name ?? '';
+            sub = this._label(ctx, {}, {size: 11, opacity: 0.7, align: Clutter.ActorAlign.CENTER, expand: false});
+            sub.clutter_text.ellipsize = 3; // END
+            sub.style = `${sub.style ?? ''} max-width: ${tileW - 4}px;`;
+            track = new St.Widget({width: W, height: H, x_align: Clutter.ActorAlign.CENTER, style: `border-radius: ${H / 2}px;`});
+            knob = new St.Widget({width: K, height: K, y: (H - K) / 2, x: 2,
+                style: `border-radius: ${K / 2}px; background-color: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);`});
+            track.add_child(knob);
+            for (const a of [name, sub, track])
+                tile.add_child(a);
+        }
 
         let on = null, busy = false, polling = false;
         const show = (state, text, animate = true) => {
             on = state;
             const green = 'rgb(52, 199, 89)';
-            track.style = `border-radius: ${H / 2}px; background-color: ${state ? green : 'rgba(255, 255, 255, 0.22)'};`;
-            disc.style = `border-radius: 22px; background-color: ${state ? green : 'rgba(255, 255, 255, 0.14)'};`;
+            const pending = text === '\u2026';
+            disc.style = `border-radius: ${D / 2}px; background-color: ${state ? green : 'rgba(255, 255, 255, 0.14)'};` +
+                (state && compact ? ' box-shadow: 0 0 14px rgba(52, 199, 89, 0.75);' : '') +
+                (compact ? ` border: 1px solid ${state ? 'rgba(255, 255, 255, 0.35)' : 'rgba(255, 255, 255, 0.18)'};` : '');
+            disc.opacity = pending && compact ? 170 : 255;
             icon.gicon = Gio.ThemedIcon.new_from_names([state ? c.iconOn ?? c.icon : c.iconOff ?? c.icon, c.icon ?? 'emblem-system-symbolic']);
-            const x = state ? W - K - 2 : 2;
-            if (animate)
-                knob.ease({x, duration: 160, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
-            else
-                knob.x = x;
-            sub.text = text ?? (state ? c.on ?? 'on' : c.off ?? 'off');
+            if (track) {
+                track.style = `border-radius: ${H / 2}px; background-color: ${state ? green : 'rgba(255, 255, 255, 0.22)'};`;
+                const x = state ? W - K - 2 : 2;
+                if (animate)
+                    knob.ease({x, duration: 160, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+                else
+                    knob.x = x;
+            }
+            if (sub)
+                sub.text = text ?? (state ? c.on ?? 'on' : c.off ?? 'off');
+            tile._awText = text ?? (state ? c.on ?? 'on' : c.off ?? 'off');
         };
         tile._awShow = show; // for tests
         const builtin = c.builtin === 'monitor';

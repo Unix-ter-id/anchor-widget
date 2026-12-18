@@ -128,3 +128,7 @@ avoid showing the same numbers twice.
 ```bash
 journalctl --user -f -o cat /usr/bin/gnome-shell | grep anchor-widgets
 ```
+
+## Compact layout
+
+`python3 tools/compact-layout.py` turns on one big glass frame around the panel (`"frame": true`, `"frameStyle"`), moves the disk rings under the batteries (`"direction": "column"` on the disk item, `"fill": false` on the side column, `"expand"` on the battery card) and makes the switch tiles icon-only (`"compact": true`: the round icon is the button and glows when on). Running it again changes nothing.
